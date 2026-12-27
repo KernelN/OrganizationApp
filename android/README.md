@@ -59,11 +59,19 @@ Now, Day, Tasks and More are native (`*Screen.kt`, `TaskSheet.kt`). They only sh
 
 Tags, the full task editor, history and settings are the web's own screens in a WebView (`WebScreenActivity.kt`), opened from More. Files leave through Android's share sheet (`src/utils/save-file.js`) and come back through its file picker. Restoring a backup signs the phone out, so the account isn't merged over it.
 
+## Alerts
+
+`engine-entry.js` returns `alerts`: the next moment to wake, what to say if an alarm is due, and the running countdown. `Alerts.kt` sets one alarm at a time and shows the notifications; `AlertReceiver.kt` handles the alarm, the notification buttons and restarts. Which kinds are on is stored on the phone only.
+
+Without touching the screen: `adb shell "am broadcast -n <package>/app.cronograma.mobile.DebugDoneReceiver --es do cameUp --es args '{\"minutes\":1}'"` starts a one-minute timer (debug builds).
+
 ## Testing without touching real data
 
 `gradlew.bat installDebug -Puitest` installs a second copy (`app.cronograma.mobile.uitest`) with its own empty database, beside the signed-in one. Uninstall it afterwards.
 
 ## Still to do
-- Alarms, notifications and the rest of the widgets.
+- The Day and To-do widgets.
+- Alerts for a timer started on another device arrive with the next sync (up to 15 minutes). Instant delivery needs Firebase Cloud Messaging.
+- `USE_EXACT_ALARM` needs a declaration in Play Console (allowed for calendar and timer apps).
 - The package id `app.cronograma.mobile` becomes permanent on the first upload to Google Play.
 - The web screens load fonts from Google on the web; inside the app they fall back to the system font.

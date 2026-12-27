@@ -1,13 +1,19 @@
 package app.cronograma.mobile
 
+import android.Manifest
+import android.app.TimePickerDialog
 import android.content.Intent
 import android.graphics.Color as Argb
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.text.format.DateFormat
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -25,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.time.Instant
+import java.time.LocalTime
 
 private val TABS = listOf("Now" to "⏱️", "Day" to "📅", "Tasks" to "✅", "More" to "⚙️")
 
@@ -43,12 +50,27 @@ class MainActivity : ComponentActivity() {
     /** The last thing sign-in had to say; stays on screen. */
     private var notice by mutableStateOf("")
     private var tab by mutableIntStateOf(0)
+    private var notificationsAllowed by mutableStateOf(true)
+
+    private val askToNotify = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        notificationsAllowed = granted
+        // Posts anything already running, such as a countdown
+        if (granted) lifecycleScope.launch { Day.run(applicationContext) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(SystemBarStyle.dark(Argb.TRANSPARENT), SystemBarStyle.dark(Argb.TRANSPARENT))
         tab = savedInstanceState?.getInt("tab") ?: 0
         Sync.every15Minutes(this)
+        // Asked once; after that it's the button under More
+        if (savedInstanceState == null && Build.VERSION.SDK_INT >= 33 && !Alerts.allowed(this)) {
+            val prefs = getSharedPreferences("alerts", MODE_PRIVATE)
+            if (!prefs.getBoolean("asked", false)) {
+                prefs.edit().putBoolean("asked", true).apply()
+                askToNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
         val views = Store.get(this).records().observe("widget").map { rows -> viewOf(rows.firstOrNull { it.id == "view" }) }
 
         // While on screen, replan as each minute starts: blocks begin and time runs out
@@ -147,6 +169,7 @@ class MainActivity : ComponentActivity() {
                 Text("Account", style = MaterialTheme.typography.titleMedium)
                 CloudSection()
             }
+            Panel { AlertSettings() }
             Panel {
                 Text("Setup", style = MaterialTheme.typography.titleMedium)
                 Actions {
@@ -156,6 +179,42 @@ class MainActivity : ComponentActivity() {
                     FilledTonalButton(onClick = { openWeb("settings") }) { Text("Settings and backup") }
                 }
             }
+        }
+    }
+
+    @Composable
+    private fun AlertSettings() {
+        var timers by remember { mutableStateOf(Alerts.timersOn(this@MainActivity)) }
+        var blocks by remember { mutableStateOf(Alerts.blocksOn(this@MainActivity)) }
+        var kickoff by remember { mutableStateOf(Alerts.kickoffOn(this@MainActivity)) }
+        var time by remember { mutableStateOf(Alerts.kickoffTime(this@MainActivity)) }
+        // Switching one on or off changes which alarms are needed
+        val apply = { lifecycleScope.launch { Day.run(applicationContext) }; Unit }
+
+        Text("Alerts on this phone", style = MaterialTheme.typography.titleMedium)
+        if (!notificationsAllowed) {
+            Text("Notifications are off for Cronograma.")
+            Button(onClick = {
+                startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+            }) { Text("Turn them on") }
+        }
+        Toggle("Meal and break timers", timers) { timers = it; Alerts.set(this@MainActivity, "timers", it); apply() }
+        Toggle("When a task block starts or ends", blocks) { blocks = it; Alerts.set(this@MainActivity, "blocks", it); apply() }
+        Toggle("Morning summary", kickoff) { kickoff = it; Alerts.set(this@MainActivity, "kickoff", it); apply() }
+        if (kickoff) OutlinedButton(onClick = {
+            TimePickerDialog(this@MainActivity, { _, hour, minute ->
+                time = LocalTime.of(hour, minute)
+                Alerts.setKickoffTime(this@MainActivity, time)
+                apply()
+            }, time.hour, time.minute, DateFormat.is24HourFormat(this@MainActivity)).show()
+        }) { Text("At $time") }
+    }
+
+    @Composable
+    private fun Toggle(label: String, on: Boolean, change: (Boolean) -> Unit) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, Modifier.weight(1f))
+            Switch(checked = on, onCheckedChange = change)
         }
     }
 
@@ -222,6 +281,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        notificationsAllowed = Alerts.allowed(this)
         account = if (Cloud.userId(this) != null) Cloud.email(this) else null
         lifecycleScope.launch {
             if (account == null) google = Cloud.googleEnabled(applicationContext)

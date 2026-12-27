@@ -17,10 +17,10 @@ const records = { meal_slots: DEFAULT_MEAL_SLOTS.map(m => ({ ...m })) };
 let previous = [];
 let clock = new Date(2026, 0, 14, 10, 0).getTime();
 
-function act(name, args) {
-  clock += 60000;
+function act(name, args, fired = null, step = 60000) {
+  clock += step;
   const output = JSON.parse(globalThis.cronograma.run(JSON.stringify({
-    records, settings, previous, action: name ? { name, args } : null, now: new Date(clock).toISOString()
+    records, settings, previous, action: name ? { name, args } : null, fired, now: new Date(clock).toISOString()
   })));
   for (const op of output.ops) {
     const list = (records[op.collection] ||= []);
@@ -92,6 +92,35 @@ out = act();
 assert(out.view.now.question?.title === 'Early', 'When it ends, the phone asks what happened');
 out = act('done', { session_id: out.view.now.question.session_id });
 assert(!out.view.now.question && out.view.tasks.length === 0, 'Done answers it');
+
+// Alerts: what the phone wakes for, and what it says
+for (const name of Object.keys(records)) delete records[name];
+previous = [];
+const at = (h, m) => new Date(2026, 0, 16, h, m).getTime();
+const iso = t => new Date(t).toISOString();
+const wakeAt = (time, extra) => { clock = time; return act(extra?.name, extra?.args, extra?.fired, 0); };
+clock = at(8, 0);
+act('addTask', { title: 'First', minutes: 30 });
+out = act('addTask', { title: 'Second', minutes: 30 });
+assert(out.alerts.wake === iso(at(9, 0)), 'It wakes when the first block starts');
+out = wakeAt(at(9, 0), { fired: iso(at(9, 0)) });
+assert(out.alerts.notice?.type === 'started' && out.alerts.notice.session_id, 'A starting block is announced');
+const firstEnd = out.alerts.notice.end;
+assert(out.alerts.wake === firstEnd, 'Then it wakes when that block ends');
+out = wakeAt(new Date(firstEnd).getTime(), { fired: firstEnd });
+assert(out.alerts.notice?.type === 'ended', 'An ended block asks what happened');
+const asked = out.alerts.notice.session_id;
+out = act('done', { session_id: asked });
+assert(!out.alerts.open.includes(asked), 'Answering it takes the question down');
+assert(wakeAt(clock + 1000, { fired: firstEnd }).alerts.notice?.type !== 'ended', 'An answered block is not asked about again');
+
+out = act('startBreak');
+assert(out.alerts.timer?.title === 'Break', 'A running break has a countdown');
+const breakEnd = out.alerts.timer.end;
+out = wakeAt(new Date(breakEnd).getTime(), { fired: breakEnd });
+assert(out.alerts.notice?.type === 'timer' && !out.alerts.timer, 'The end of a break is announced');
+out = act('extendEvent', { event_id: out.alerts.notice.event_id, minutes: 15 });
+assert(out.alerts.timer && out.view.now.current?.kind === 'break', '15 more minutes goes back to the break');
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 process.exit(failed ? 1 : 0);

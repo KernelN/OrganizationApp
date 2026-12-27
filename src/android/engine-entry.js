@@ -54,6 +54,17 @@ function apply(data, ops) {
 const taskOp = task => ({ collection: 'tasks', id: task.id, after: task });
 const findTask = (data, id) => data.tasks.find(t => t.id === id);
 
+/**
+ * Answering for a block that has ended: the same task may already have been picked
+ * up again since, and that second session must not be asked about too.
+ */
+function answering(result, session, data, now) {
+  if (!result) return result;
+  const others = closeSessions(data, session.task_id, 'skipped', now)
+    .filter(op => op.id !== session.id && !result.ops.some(o => o.id === op.id));
+  return { ...result, ops: [...others, ...result.ops] };
+}
+
 /** Ends work in progress or unanswered prompts on a task completed or removed. */
 const closeSessions = (data, taskId, status, now) => data.work_sessions
   .filter(s => s.task_id === taskId && !s.end && s.status !== 'skipped')
@@ -71,7 +82,11 @@ function actionFor(name, args, data, blocks, view, now) {
 
   switch (name) {
     case 'done': {
-      if (session || block) return actions.finishItem(state, session ? { session } : { block }, now);
+      if (session) {
+        const done = actions.finishItem(state, { session }, now);
+        return findTask(data, session.task_id)?.recurrence ? done : answering(done, session, data, now);
+      }
+      if (block) return actions.finishItem(state, { block }, now);
       // The widget's button: what is running, or with nothing running the next task
       const { current, upNext } = view;
       const target = current && !current.kind ? current : upNext.find(b => !b.kind);
@@ -79,8 +94,8 @@ function actionFor(name, args, data, blocks, view, now) {
       const running = data.work_sessions.find(s => s.id === target.session_id);
       return actions.finishItem(state, running ? { session: running } : { block: target }, now);
     }
-    case 'moreTime': return session && actions.moreTime(state, session, 15, now);
-    case 'didNotStart': return session && actions.didNotStart(state, session, now);
+    case 'moreTime': return session && answering(actions.moreTime(state, session, 15, now), session, data, now);
+    case 'didNotStart': return session && answering(actions.didNotStart(state, session, now), session, data, now);
     case 'notToday': return (session || block) && actions.notToday(state, session ? { session } : { block }, now);
     case 'startTask': return block && actions.startTask(state, block, now);
     case 'startMeal': return actions.startMeal(state, data.meal_slots.find(m => m.id === args.meal_id) || null, now);
@@ -88,6 +103,18 @@ function actionFor(name, args, data, blocks, view, now) {
     case 'cameUp': return actions.somethingCameUp(state, { minutes: args.minutes, title: args.title }, now);
     case 'adjustEvent': return event && actions.adjustEvent(state, event, args.minutes, now);
     case 'skipRest': return actions.skipRest(state, now);
+    // From the "it's over" notification of a meal, break or interruption
+    case 'extendEvent': {
+      if (!event) return null;
+      const longer = actions.adjustEvent(state, event, args.minutes, now);
+      const begun = data.work_sessions.filter(s => !s.end && s.status === 'provisional' && s.start >= event.end);
+      return { ...longer, ops: [...begun.map(s => ({ collection: 'work_sessions', id: s.id, after: { ...s, end: s.start, status: 'skipped' } })), ...longer.ops] };
+    }
+    case 'startNext': {
+      if (view.current) return null;
+      const next = view.upNext.find(b => !b.kind);
+      return next ? actions.startTask(state, next, now) : null;
+    }
     case 'startFresh': return actions.startFresh(state, now);
     case 'makeLighter': return actions.makeLighter(state, now);
     case 'changeFullness': return actions.changeFullness(state, args.direction, now);
@@ -129,6 +156,51 @@ function actionFor(name, args, data, blocks, view, now) {
     }
     default: throw new Error(`Unknown action: ${name}`);
   }
+}
+
+const ms = value => new Date(value).getTime();
+// An alarm can arrive a little late
+const same = (a, b) => Math.abs(ms(a) - ms(b)) < 60000;
+
+/** The next moment something starts or ends, for the phone to wake up at. */
+function nextWake(data, schedule, now) {
+  const nowMs = ms(now);
+  const times = [
+    ...(schedule.blocks || []).filter(b => !b.kind).flatMap(b => [b.start, b.end]),
+    ...data.work_sessions.filter(s => !s.end && s.status !== 'skipped').map(s => s.planned_end),
+    ...data.day_events.filter(e => e.type === 'meal' || e.type === 'break' || e.type === 'exception').map(e => e.end)
+  ].map(ms).filter(t => t > nowMs);
+  return times.length ? new Date(Math.min(...times)).toISOString() : null;
+}
+
+/**
+ * What to say when the phone wakes at `at`, judged from how things stand now, so
+ * something already answered says nothing.
+ */
+function noticeFor(data, schedule, at, now) {
+  const blocks = schedule.blocks || [];
+  const title = id => findTask(data, id)?.title || 'Task';
+  const open = data.work_sessions.filter(s => !s.end && s.status !== 'skipped');
+  const running = open.find(s => ms(s.start) <= ms(now) && ms(s.planned_end) > ms(now));
+  const current = running && { title: title(running.task_id), end: running.planned_end };
+
+  const over = data.day_events.find(e => (e.type === 'meal' || e.type === 'break' || e.type === 'exception') && same(e.end, at) && ms(e.end) <= ms(now));
+  if (over) return { type: 'timer', title: over.title, event_id: over.id, next: current || null };
+
+  const ended = open.find(s => same(s.planned_end, at) && ms(s.planned_end) <= ms(now));
+  if (ended) return { type: 'ended', title: title(ended.task_id), session_id: ended.id, next: current || null };
+
+  const fixed = blocks.find(b => b.is_locked && !b.kind && same(b.start, at));
+  if (fixed) return { type: 'appointment', title: title(fixed.task_id), end: fixed.end };
+
+  if (running && same(running.start, at)) return { type: 'started', title: title(running.task_id), session_id: running.id, end: running.planned_end };
+  return null;
+}
+
+/** The meal, break or interruption running now, shown as a countdown. */
+function timerNow(data, now) {
+  const event = data.day_events.find(e => (e.type === 'meal' || e.type === 'break' || e.type === 'exception') && ms(e.start) <= ms(now) && ms(e.end) > ms(now));
+  return event ? { event_id: event.id, title: event.title, end: event.end } : null;
 }
 
 /** Everything the native screens and widgets show. */
@@ -223,11 +295,11 @@ function screens(data, schedule, now) {
 }
 
 /**
- * @param {string} json - { records: {collection: [...]}, settings, previous: blocks[], action: {name, args}|null, now }
- * @returns {string} - { ops, plan, view, change: {label, moved, undo}|null }
+ * @param {string} json - { records: {collection: [...]}, settings, previous: blocks[], action: {name, args}|null, fired: time|null, now }
+ * @returns {string} - { ops, plan, view, change: {label, moved, undo}|null, alerts: {wake, notice, timer, open} }
  */
 function run(json) {
-  const { records, settings, previous = [], action, now } = JSON.parse(json);
+  const { records, settings, previous = [], action, fired, now } = JSON.parse(json);
   const data = { settings };
   for (const name of COLLECTIONS) data[name] = records[name] || [];
 
@@ -275,7 +347,20 @@ function run(json) {
     }
   }
 
-  return JSON.stringify({ ops, plan: schedule.blocks, view: screens(data, schedule, now), change, utcOffsetMinutes: -new Date(now).getTimezoneOffset() });
+  return JSON.stringify({
+    ops,
+    plan: schedule.blocks,
+    view: screens(data, schedule, now),
+    change,
+    alerts: {
+      wake: nextWake(data, schedule, now),
+      notice: fired ? noticeFor(data, schedule, fired, now) : null,
+      timer: timerNow(data, now),
+      // Sessions still waiting for an answer, so an answered notification can be taken down
+      open: data.work_sessions.filter(s => !s.end && s.status !== 'skipped').map(s => s.id)
+    },
+    utcOffsetMinutes: -new Date(now).getTimezoneOffset()
+  });
 }
 
 /** What a new install starts with, the same as on the web. */

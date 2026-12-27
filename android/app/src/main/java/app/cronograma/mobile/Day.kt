@@ -47,12 +47,14 @@ object Day {
     }
 
     fun undo(context: Context) {
+        AppScope.launch { undoNow(context.applicationContext) }
+    }
+
+    suspend fun undoNow(context: Context) {
         val last = change.value ?: return
         change.value = null
-        AppScope.launch {
-            withContext(Dispatchers.IO) { Store.get(context).write(last.undo) }
-            run(context.applicationContext, repack = true)
-        }
+        withContext(Dispatchers.IO) { Store.get(context).write(last.undo) }
+        run(context, repack = true)
     }
 
     /**
@@ -65,6 +67,7 @@ object Day {
                 seed(context)
                 val started = SystemClock.elapsedRealtime()
                 val store = Store.get(context)
+                val due = Alerts.due(context)
                 withEngine(context) { js ->
                     // Redone if sync or a web screen wrote while this was being worked out
                     for (attempt in 1..3) {
@@ -77,6 +80,7 @@ object Day {
                             .put("settings", store.records().get("settings", "user_settings")!!.json())
                             .put("previous", previous ?: JSONArray())
                             .put("action", action?.let { JSONObject().put("name", it).put("args", args) } ?: JSONObject.NULL)
+                            .put("fired", due.wake ?: JSONObject.NULL)
                             .put("now", Instant.now().toString())
                         val output = JSONObject(js.evaluate<String>("cronograma.run(${JSONObject.quote(input.toString())})"))
 
@@ -111,6 +115,7 @@ object Day {
                                 })
                             )
                         }
+                        Alerts.apply(context, output, due, acted = action != null)
                         Log.i(TAG, "action=$action changes=${ops.length()} total=${SystemClock.elapsedRealtime() - started}ms utcOffset=${output.getInt("utcOffsetMinutes")}")
                         break
                     }
