@@ -250,7 +250,7 @@ export class CronoCalendarMonthView extends LitElement {
                       🏷️ ${tag.name}
                     </div>
                     ${tagBlocks.map(b => {
-                      const task = this.tasks.find(t => t.id === b.task_id) || { title: 'Task', color: tag.color };
+                      const task = this.tasks.find(t => t.id === b.task_id) || { title: b.title || 'Task', color: tag.color };
                       const color = task.color || tag.color;
                       return html`
                         <div class="month-nested-task" style="background: rgba(255, 255, 255, 0.05);">
@@ -270,7 +270,7 @@ export class CronoCalendarMonthView extends LitElement {
                 return html`
                   <div class="month-untagged-box">
                     ${untaggedBlocks.map(b => {
-                      const task = this.tasks.find(t => t.id === b.task_id) || { title: 'Task', color: '#6366F1' };
+                      const task = this.tasks.find(t => t.id === b.task_id) || { title: b.title || 'Task', color: '#6366F1' };
                       const color = task.color || '#6366F1';
                       const taskBg = hexToRgba(color, 0.15);
                       return html`

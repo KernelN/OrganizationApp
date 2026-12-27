@@ -3,7 +3,7 @@ import { isValidHexColor, isValidHHMM } from '../utils/validators.js';
 
 export const TASK_SCHEMA = {
   name: 'task',
-  requiredFields: ['title', 'duration_hours', 'priority']
+  requiredFields: ['title', 'priority']
 };
 
 export const TAG_SCHEMA = {
@@ -29,8 +29,9 @@ export function validateTask(task) {
   if (!task.title || typeof task.title !== 'string' || task.title.trim() === '') {
     throw new ValidationError('Task title is required.');
   }
-  if (typeof task.duration_hours !== 'number' || task.duration_hours <= 0) {
-    throw new ValidationError('Task duration_hours must be a positive number.');
+  // No duration means the task waits in the Inbox
+  if (task.duration_hours != null && (typeof task.duration_hours !== 'number' || task.duration_hours <= 0)) {
+    throw new ValidationError('Task duration_hours must be a positive number, or empty.');
   }
   if (typeof task.priority !== 'number' || task.priority < -100 || task.priority > 100) {
     throw new ValidationError('Task priority must be an integer between -100 and 100.');

@@ -170,6 +170,10 @@ console.log('--- Testing the live day ---');
     .reduce((sum, b) => sum + (new Date(b.end) - new Date(b.start)) / 60000, 0);
   assert(more > minutes, '"A bit more" plans more');
 
+  w.apply(actions.startTask(w, s.blocks.find(b => b.task_id === 'SMALL' && !b.is_current), at('12:05')));
+  s = w.compute(at('12:05'));
+  assert(describeNow(s, w, at('12:05')).current?.task_id === 'SMALL', 'Starting a task ends the rest after a fresh start');
+
   w.apply(actions.closeDay(w, at('12:00')));
   s = w.compute(at('12:00'));
   assert(s.blocks.filter(b => new Date(b.start).getDate() === 10 && !b.kind && !b.is_locked).length === 0, '"That\'s it for today" moves the rest');

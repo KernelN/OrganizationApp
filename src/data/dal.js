@@ -40,4 +40,10 @@ export class DataAccessLayer {
   /* ── Bulk Operations ── */
   async exportAll() { throw new Error('Not implemented'); }
   async importAll(data) { throw new Error('Not implemented'); }
+
+  /* Live-day records: work_sessions, day_events, meal_slots, occurrences */
+  async listRecords(store) { throw new Error('Not implemented'); }
+  async saveRecord(store, record) { throw new Error('Not implemented'); }
+  async removeRecord(store, id) { throw new Error('Not implemented'); }
+  async pruneHistory() { throw new Error('Not implemented'); }
 }

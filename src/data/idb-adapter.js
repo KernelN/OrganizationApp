@@ -8,7 +8,19 @@ import { advanceRecurrenceOccurrence } from '../utils/date-utils.js';
 import { getTagAncestors, getTagDescendants, getNearestActiveAncestor } from '../utils/validators.js';
 
 const DB_NAME = 'cronograma_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
+/** Live-day record stores. Each record has an `id`. */
+export const LIVE_STORES = ['work_sessions', 'day_events', 'meal_slots', 'occurrences'];
+const ALL_STORES = ['tasks', 'tags', 'dependencies', 'time_logs', 'settings', ...LIVE_STORES];
+const EVERY_DAY = [0, 1, 2, 3, 4, 5, 6];
+
+/** Starting meals; all of them can be edited or removed. */
+export const DEFAULT_MEAL_SLOTS = [
+  { id: 'breakfast', name: 'Breakfast', icon: '🥣', duration_minutes: 30, preferred_time: '08:00', latest_time: '10:30', days: EVERY_DAY },
+  { id: 'lunch', name: 'Lunch', icon: '🍽️', duration_minutes: 45, preferred_time: '13:00', latest_time: '15:30', days: EVERY_DAY },
+  { id: 'merienda', name: 'Merienda', icon: '☕', duration_minutes: 20, preferred_time: '17:00', latest_time: '18:30', days: EVERY_DAY },
+  { id: 'dinner', name: 'Dinner', icon: '🍲', duration_minutes: 45, preferred_time: '21:00', latest_time: '22:30', days: EVERY_DAY }
+];
 const SETTINGS_KEY = 'user_settings';
 
 export const DEFAULT_SETTINGS = {
@@ -38,6 +50,7 @@ export const DEFAULT_SETTINGS = {
   completed_history_limit: 100,
   default_accumulation_cap: 5,
   default_splittable: true,
+  break_pool: { minutes_per_day: 30, typical_minutes: 15, days: [0, 1, 2, 3, 4] },
   locale: 'en',
   vercel_sync: {
     enabled: false,
@@ -55,7 +68,7 @@ export class IndexedDBAdapter extends DataAccessLayer {
 
   async _initDB() {
     return openDB(DB_NAME, DB_VERSION, {
-      upgrade(db, oldVersion) {
+      upgrade(db, oldVersion, newVersion, transaction) {
         // Tasks store
         if (!db.objectStoreNames.contains('tasks')) {
           const taskStore = db.createObjectStore('tasks', { keyPath: 'id' });
@@ -85,11 +98,23 @@ export class IndexedDBAdapter extends DataAccessLayer {
           logStore.createIndex('logged_at', 'logged_at', { unique: false });
         }
 
-        // Settings store
-        if (db.objectStoreNames.contains('settings')) {
+        // Settings store. Only version 1 had an incompatible one; never drop it again.
+        if (oldVersion < 2 && db.objectStoreNames.contains('settings')) {
           db.deleteObjectStore('settings');
         }
-        db.createObjectStore('settings', { keyPath: 'key' });
+        if (!db.objectStoreNames.contains('settings')) {
+          db.createObjectStore('settings', { keyPath: 'key' });
+        }
+
+        // Live-day stores
+        for (const name of LIVE_STORES) {
+          if (!db.objectStoreNames.contains(name)) {
+            db.createObjectStore(name, { keyPath: 'id' });
+            if (name === 'meal_slots') {
+              for (const meal of DEFAULT_MEAL_SLOTS) transaction.objectStore(name).put(meal);
+            }
+          }
+        }
       }
     });
   }
@@ -614,6 +639,9 @@ export class IndexedDBAdapter extends DataAccessLayer {
       await db.put('settings', defaultWithKey);
       return defaultWithKey;
     }
+    if (!settings.break_pool) {
+      settings.break_pool = { ...DEFAULT_SETTINGS.break_pool };
+    }
     if (!settings.vercel_sync) {
       settings.vercel_sync = { ...DEFAULT_SETTINGS.vercel_sync };
     } else {
@@ -642,10 +670,36 @@ export class IndexedDBAdapter extends DataAccessLayer {
     return updated;
   }
 
+  /* ── Live-day records ── */
+  async listRecords(store) {
+    const db = await this.dbPromise;
+    return db.getAll(store);
+  }
+
+  async saveRecord(store, record) {
+    const db = await this.dbPromise;
+    await db.put(store, record);
+    return record;
+  }
+
+  async removeRecord(store, id) {
+    const db = await this.dbPromise;
+    await db.delete(store, id);
+  }
+
+  /** Drops the oldest completed tasks beyond the history limit. */
+  async pruneHistory() {
+    const settings = await this.getSettings();
+    await this._enforceHistoryLimit(settings.completed_history_limit);
+  }
+
   /* ── Bulk Export / Import ── */
   async exportAll() {
     const db = await this.dbPromise;
+    const live = {};
+    for (const name of LIVE_STORES) live[name] = await db.getAll(name);
     return {
+      ...live,
       tasks: await db.getAll('tasks'),
       tags: await db.getAll('tags'),
       dependencies: await db.getAll('dependencies'),
@@ -656,7 +710,13 @@ export class IndexedDBAdapter extends DataAccessLayer {
 
   async importAll(data) {
     const db = await this.dbPromise;
-    const tx = db.transaction(['tasks', 'tags', 'dependencies', 'time_logs', 'settings'], 'readwrite');
+    const tx = db.transaction(ALL_STORES, 'readwrite');
+    // A backup made before these stores existed leaves them as they are
+    for (const name of LIVE_STORES) {
+      if (!Array.isArray(data[name])) continue;
+      await tx.objectStore(name).clear();
+      for (const record of data[name]) await tx.objectStore(name).put(record);
+    }
 
     await tx.objectStore('tasks').clear();
     await tx.objectStore('tags').clear();

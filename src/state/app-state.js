@@ -3,7 +3,14 @@ import { VercelSync } from '../data/vercel-sync.js';
 import { scheduleState } from './schedule-state.js';
 import { eventBus } from './event-bus.js';
 import { applyAccentColor } from '../utils/color-utils.js';
-import { checkMissedOccurrences } from '../utils/date-utils.js';
+import { checkMissedOccurrences, formatDateISO } from '../utils/date-utils.js';
+import { activeEvent, diffPlans } from '../engine/live-day.js';
+import { adoptPlannedBlock } from './live-actions.js';
+import { playChime } from '../utils/chime.js';
+
+const TICK_MS = 30000;
+/** Today's plan, kept so a reopened app still knows what should have started. */
+const PLAN_KEY = 'crono_plan';
 
 class AppState {
   constructor() {
@@ -17,7 +24,16 @@ class AppState {
     this.dependencies = [];
     this.settings = {};
     this.timeLogs = [];
+    this.sessions = [];
+    this.events = [];
+    this.mealSlots = [];
+    this.occurrences = [];
     this.schedule = scheduleState.schedule;
+    /** The latest undoable action: { label, ops, moved } */
+    this.lastChange = null;
+    this._requestId = 0;
+    this._diffAfter = null;
+    this._activeEventId = null;
 
     this.syncDebounceTimer = null;
     this.isInitialized = false;
@@ -35,25 +51,11 @@ class AppState {
       this.tags = await this.dal.getTags();
       this.dependencies = await this.dal.getDependencies();
       this.timeLogs = await this.dal.getTimeLogs();
+      await this._loadLiveRecords();
+      this._restorePlan();
 
       // 1b. Check missed occurrences for recurring tasks
-      const now = new Date().toISOString();
-      for (const t of this.tasks) {
-        if (t.recurrence && t.status === 'active') {
-          const { missedCount, newNextOccurrence, newAccumulatedCount } = checkMissedOccurrences(t, now);
-          if (missedCount > 0) {
-            const updated = await this.dal.updateTask(t.id, {
-              accumulated_count: newAccumulatedCount,
-              recurrence: {
-                ...t.recurrence,
-                next_occurrence: newNextOccurrence
-              }
-            });
-            const idx = this.tasks.findIndex(item => item.id === t.id);
-            if (idx !== -1) this.tasks[idx] = updated;
-          }
-        }
-      }
+      await this._catchUpRoutines();
 
       // 2. Initialize Vercel sync config
       if (this.settings.vercel_sync) {
@@ -77,6 +79,7 @@ class AppState {
               this.tags = await this.dal.getTags();
               this.dependencies = await this.dal.getDependencies();
               this.timeLogs = await this.dal.getTimeLogs();
+              await this._loadLiveRecords();
               applyAccentColor(this.settings.accent_color);
 
               const updatedSync = { ...(this.settings.vercel_sync || {}), last_synced_at: remoteMeta.synced_at };
@@ -96,6 +99,7 @@ class AppState {
 
       // 4. Trigger initial schedule computation
       this.triggerRecompute();
+      this._startClock();
 
       this.isInitialized = true;
       this.notify();
@@ -113,8 +117,15 @@ class AppState {
     this.worker.onmessage = (e) => {
       const { type, payload } = e.data || {};
       if (type === 'SCHEDULE') {
+        if (this._diffAfter && payload.request_id >= this._diffAfter.requestId) {
+          if (this.lastChange) {
+            this.lastChange.moved = diffPlans(this._diffAfter.blocks, payload.blocks, payload.computed_at);
+          }
+          this._diffAfter = null;
+        }
         scheduleState.setSchedule(payload);
         this.schedule = payload;
+        this._savePlan();
         this.notify();
       } else if (type === 'STATUS') {
         scheduleState.setStatus(payload.state);
@@ -123,28 +134,221 @@ class AppState {
         eventBus.emit('toast:show', { message: `Scheduler error: ${payload.message}`, type: 'error' });
       }
     };
-
-    // Configure timer interval in worker
-    if (this.settings.scheduler_interval_minutes) {
-      this.worker.postMessage({
-        type: 'CONFIG',
-        payload: { interval_ms: this.settings.scheduler_interval_minutes * 60 * 1000 }
-      });
-    }
   }
 
-  triggerRecompute() {
+  /**
+   * @param {Object} [options]
+   * @param {boolean} [options.repack] - Lay the plan out again instead of keeping blocks in place
+   * @param {boolean} [options.adopt] - First assume a block that has started is being followed
+   */
+  async triggerRecompute({ repack = false, adopt = true } = {}) {
     if (!this.worker) return;
+    if (adopt) await this._adopt();
     this.worker.postMessage({
       type: 'COMPUTE',
       payload: {
+        request_id: ++this._requestId,
         tasks: this.tasks,
         tags: this.tags,
         dependencies: this.dependencies,
         settings: this.settings,
-        now: new Date().toISOString()
+        now: new Date().toISOString(),
+        live: {
+          sessions: this.sessions,
+          events: this.events,
+          mealSlots: this.mealSlots,
+          breakPool: this.settings.break_pool,
+          handled: this.occurrences.map(o => o.id),
+          previousBlocks: repack ? [] : this.schedule.blocks
+        }
       }
     });
+  }
+
+  /* ── Live day ── */
+
+  /** The state that live actions read. */
+  liveState() {
+    return {
+      tasks: this.tasks,
+      sessions: this.sessions,
+      events: this.events,
+      occurrences: this.occurrences,
+      mealSlots: this.mealSlots,
+      settings: this.settings,
+      plan: this.schedule.blocks || []
+    };
+  }
+
+  /**
+   * Applies the result of a live action and remembers it for undo.
+   * @param {Object|null} result - { label, ops, repack }
+   */
+  async perform(result) {
+    if (!result) return;
+    try {
+      const before = this.schedule.blocks || [];
+      const ops = await this._write(result.ops);
+      this.lastChange = { label: result.label, ops, moved: [] };
+      this._diffAfter = { blocks: before, requestId: this._requestId + 1 };
+      if (ops.some(op => op.collection === 'tasks' && op.after.status === 'completed')) {
+        await this.dal.pruneHistory();
+        this.tasks = await this.dal.getTasks();
+      }
+      this._activeEventId = activeEvent(this.events, Date.now())?.id || null;
+      await this.triggerRecompute({ repack: result.repack, adopt: false });
+      this.debounceSync();
+      this.notify();
+    } catch (err) {
+      eventBus.emit('toast:show', { message: err.message, type: 'error' });
+      throw err;
+    }
+  }
+
+  async undoLastChange() {
+    const change = this.lastChange;
+    if (!change) return;
+    this.lastChange = null;
+    for (const op of [...change.ops].reverse()) {
+      if (op.before) await this.dal.saveRecord(op.store, op.before);
+      else await this.dal.removeRecord(op.store, op.id);
+    }
+    this.tasks = await this.dal.getTasks();
+    await this._loadLiveRecords();
+    await this.triggerRecompute({ repack: true, adopt: false });
+    this.debounceSync();
+    this.notify();
+  }
+
+  dismissChange() {
+    this.lastChange = null;
+    this.notify();
+  }
+
+  async saveMealSlot(meal) {
+    await this.dal.saveRecord('meal_slots', meal);
+    await this._afterMealChange();
+  }
+
+  async deleteMealSlot(id) {
+    await this.dal.removeRecord('meal_slots', id);
+    await this._afterMealChange();
+  }
+
+  async _afterMealChange() {
+    this.mealSlots = await this.dal.listRecords('meal_slots');
+    await this.triggerRecompute({ repack: true });
+    this.debounceSync();
+    this.notify();
+  }
+
+  async _write(ops) {
+    const lists = {
+      tasks: 'tasks',
+      work_sessions: 'sessions',
+      day_events: 'events',
+      occurrences: 'occurrences'
+    };
+    const applied = [];
+    for (const op of ops) {
+      const list = this[lists[op.collection]];
+      const index = list.findIndex(r => r.id === op.id);
+      const before = index === -1 ? null : list[index];
+      await this.dal.saveRecord(op.collection, op.after);
+      if (index === -1) list.push(op.after);
+      else list[index] = op.after;
+      applied.push({ ...op, store: op.collection, before });
+    }
+    return applied;
+  }
+
+  async _adopt() {
+    // Two ticks arriving together must not start the same block twice
+    if (this._adopting) return;
+    const result = adoptPlannedBlock(this.liveState(), new Date().toISOString());
+    if (!result) return;
+    this._adopting = true;
+    try {
+      await this._write(result.ops);
+      this.debounceSync();
+    } finally {
+      this._adopting = false;
+    }
+  }
+
+  /** Ends work in progress on a task that was completed or removed elsewhere. */
+  async _closeSessions(taskId, status) {
+    const now = new Date().toISOString();
+    const ops = this.sessions
+      .filter(s => s.task_id === taskId && !s.end && s.status !== 'skipped' && s.planned_end > now)
+      .map(s => ({ collection: 'work_sessions', id: s.id, after: { ...s, end: now, status } }));
+    await this._write(ops);
+  }
+
+  async _loadLiveRecords() {
+    this.sessions = await this.dal.listRecords('work_sessions');
+    this.events = await this.dal.listRecords('day_events');
+    this.mealSlots = await this.dal.listRecords('meal_slots');
+    this.occurrences = await this.dal.listRecords('occurrences');
+  }
+
+  async _catchUpRoutines() {
+    const now = new Date().toISOString();
+    const handled = new Set(this.occurrences.map(o => o.id));
+    for (const t of this.tasks) {
+      if (!t.recurrence || t.status !== 'active') continue;
+      const { missedCount, advanced, newNextOccurrence, newAccumulatedCount } = checkMissedOccurrences(t, now, handled);
+      if (missedCount === 0 && !advanced) continue;
+      const updated = await this.dal.updateTask(t.id, {
+        accumulated_count: newAccumulatedCount,
+        recurrence: { ...t.recurrence, next_occurrence: newNextOccurrence }
+      });
+      const idx = this.tasks.findIndex(item => item.id === t.id);
+      if (idx !== -1) this.tasks[idx] = updated;
+    }
+  }
+
+  _savePlan() {
+    try {
+      const today = formatDateISO(new Date());
+      const blocks = (this.schedule.blocks || []).filter(b => formatDateISO(b.start) === today);
+      localStorage.setItem(PLAN_KEY, JSON.stringify({ date: today, blocks }));
+    } catch {
+      // Storage full or blocked: the plan is recomputed anyway
+    }
+  }
+
+  _restorePlan() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(PLAN_KEY));
+      if (saved?.date === formatDateISO(new Date())) {
+        this.schedule = { ...this.schedule, blocks: saved.blocks };
+      }
+    } catch {
+      // Nothing saved yet
+    }
+  }
+
+  _startClock() {
+    this._activeEventId = activeEvent(this.events, Date.now())?.id || null;
+    setInterval(() => this._tick(), TICK_MS);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) this._tick();
+    });
+  }
+
+  async _tick() {
+    const active = activeEvent(this.events, Date.now());
+    if (this._activeEventId && !active) {
+      const ended = this.events.find(e => e.id === this._activeEventId);
+      if (ended) {
+        playChime();
+        eventBus.emit('toast:show', { message: `${ended.title} time is up.`, type: 'info', duration: 0 });
+      }
+    }
+    this._activeEventId = active?.id || null;
+    await this.triggerRecompute();
+    this.notify();
   }
 
   debounceSync() {
@@ -216,10 +420,11 @@ class AppState {
   async deleteTask(id) {
     try {
       await this.dal.deleteTask(id);
+      await this._closeSessions(id, 'skipped');
       this.tasks = this.tasks.filter(t => t.id !== id);
       this.dependencies = this.dependencies.filter(d => d.task_id !== id && d.depends_on_id !== id);
       this.timeLogs = this.timeLogs.filter(l => l.task_id !== id);
-      this.triggerRecompute();
+      this.triggerRecompute({ repack: true });
       this.debounceSync();
       this.notify();
       eventBus.emit('toast:show', { message: 'Task deleted.', type: 'info' });
@@ -232,9 +437,10 @@ class AppState {
   async completeTask(id) {
     try {
       const completed = await this.dal.completeTask(id);
+      await this._closeSessions(id, 'confirmed');
       const idx = this.tasks.findIndex(t => t.id === id);
       if (idx !== -1) this.tasks[idx] = completed;
-      this.triggerRecompute();
+      this.triggerRecompute({ repack: true });
       this.debounceSync();
       this.notify();
 
@@ -398,7 +604,7 @@ class AppState {
       if (updates.vercel_sync) {
         this.sync.updateConfig(updates.vercel_sync);
       }
-      this.triggerRecompute();
+      this.triggerRecompute({ repack: true });
       this.debounceSync();
       this.notify();
       eventBus.emit('toast:show', { message: 'Settings saved.', type: 'success' });
@@ -452,35 +658,14 @@ class AppState {
         this.sync.updateConfig(this.settings.vercel_sync);
       }
 
-      // Check missed occurrences for any active recurring tasks in imported dataset
-      const now = new Date().toISOString();
-      for (const t of this.tasks) {
-        if (t.recurrence && t.status === 'active') {
-          const { missedCount, newNextOccurrence, newAccumulatedCount } = checkMissedOccurrences(t, now);
-          if (missedCount > 0) {
-            const updated = await this.dal.updateTask(t.id, {
-              accumulated_count: newAccumulatedCount,
-              recurrence: {
-                ...t.recurrence,
-                next_occurrence: newNextOccurrence
-              }
-            });
-            const idx = this.tasks.findIndex(item => item.id === t.id);
-            if (idx !== -1) this.tasks[idx] = updated;
-          }
-        }
-      }
+      await this._loadLiveRecords();
+      this.lastChange = null;
 
-      // Reconfigure worker timer interval if changed
-      if (this.worker && this.settings.scheduler_interval_minutes) {
-        this.worker.postMessage({
-          type: 'CONFIG',
-          payload: { interval_ms: this.settings.scheduler_interval_minutes * 60 * 1000 }
-        });
-      }
+      // Check missed occurrences for any active recurring tasks in imported dataset
+      await this._catchUpRoutines();
 
       // Recompute schedule and notify UI components
-      this.triggerRecompute();
+      this.triggerRecompute({ repack: true, adopt: false });
       this.notify();
 
       // NOTE: We deliberately do NOT call this.debounceSync() here, ensuring no auto-push

@@ -1,4 +1,5 @@
 import { LitElement, html, css } from 'lit';
+import './day-settings.js';
 import { sharedStyles } from '../../styles/shared-styles.js';
 import { appState, AppStateController } from '../../state/app-state.js';
 import { VercelSync } from '../../data/vercel-sync.js';
@@ -317,6 +318,11 @@ export class CronoSettingsView extends LitElement {
 
     return html`
       <h2 style="margin: 0; font-size: 18px;">Settings</h2>
+
+      <div class="section-card">
+        <h3 class="section-title">🍽️ Meals & Breaks</h3>
+        <crono-day-settings></crono-day-settings>
+      </div>
 
       <!-- Schedule Settings -->
       <div class="section-card">

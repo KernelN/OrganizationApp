@@ -92,6 +92,10 @@ export class VercelSync {
         tags: data.tags,
         dependencies: data.dependencies,
         time_logs: data.time_logs,
+        work_sessions: data.work_sessions,
+        day_events: data.day_events,
+        meal_slots: data.meal_slots,
+        occurrences: data.occurrences,
         settings: sanitizedSettings
       };
 

@@ -132,8 +132,10 @@ export function planReserves({ nowMs, horizonMs, live = {}, workWindows = {}, bu
 
   const today = formatDateISO(new Date(nowMs));
   const light = lightDay(events, today);
-  if (light && light.rest_until && ms(light.rest_until) > nowMs) {
-    add({ id: `rest:${light.id}`, kind: 'break', title: 'Breathe first', start: light.start, end: light.rest_until });
+  // The rest after a fresh start ends as soon as anything else is started
+  const resumed = light && (active || sessions.some(s => s.status !== 'skipped' && ms(s.start) >= ms(light.start)));
+  if (light && !light.closed && !resumed && light.rest_until && ms(light.rest_until) > nowMs) {
+    add({ id: `rest:${light.id}`, kind: 'break', title: 'Breathe first', is_current: true, start: light.start, end: light.rest_until });
   }
 
   const day = parseISOToLocalDate(new Date(nowMs));

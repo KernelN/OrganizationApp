@@ -336,7 +336,7 @@ export class CronoCalendarWeekView extends LitElement {
                       </div>
                       <div class="tag-window-body">
                         ${tagBlocks.map(block => {
-                          const task = this.tasks.find(t => t.id === block.task_id) || { title: 'Task', color: tag.color };
+                          const task = this.tasks.find(t => t.id === block.task_id) || { title: block.title || 'Task', color: tag.color };
                           return html`
                             <div
                               class="block-item"
@@ -363,7 +363,7 @@ export class CronoCalendarWeekView extends LitElement {
                   <div class="untagged-section">
                     <div class="untagged-header">📋 Other Tasks</div>
                     ${untaggedBlocks.map(block => {
-                      const task = this.tasks.find(t => t.id === block.task_id) || { title: 'Task', color: '#6366F1' };
+                      const task = this.tasks.find(t => t.id === block.task_id) || { title: block.title || 'Task', color: '#6366F1' };
                       return html`
                         <div class="block-item">
                           <crono-calendar-event-block

@@ -312,7 +312,7 @@ export class CronoCalendarDayView extends LitElement {
 
             const topPx = startMins;
             const heightPx = Math.max(24, endMins - startMins);
-            const task = this.tasks.find(t => t.id === block.task_id) || { title: 'Task', color: '#6366F1' };
+            const task = this.tasks.find(t => t.id === block.task_id) || { title: block.title || 'Task', color: '#6366F1' };
 
             return html`
               <div

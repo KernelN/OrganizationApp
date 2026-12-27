@@ -218,7 +218,7 @@ export class CronoTaskCard extends LitElement {
                   🔄 ${this.task.recurrence.type}${this.task.recurrence.max_repeats ? ` (${this.task.recurrence.iterations_completed || 0}/${this.task.recurrence.max_repeats})` : ''}
                 </span>
               ` : ''}
-              <span>⏱ ${formatDuration(this.task.duration_hours)}</span>
+              <span>⏱ ${this.task.duration_hours ? formatDuration(this.task.duration_hours) : 'Inbox'}</span>
               ${tagDisplay ? html`<span>🏷 ${tagDisplay}</span>` : ''}
               ${this.task.deadline ? html`<span>📅 ${this.task.deadline.split('T')[0]}</span>` : ''}
             </div>

@@ -3,6 +3,7 @@ import { sharedStyles } from './styles/shared-styles.js';
 import { appState, AppStateController } from './state/app-state.js';
 import { scheduleState } from './state/schedule-state.js';
 import './components/shared/toast-notification.js';
+import './components/now/now-view.js';
 import './components/calendar/calendar-view.js';
 import './components/tasks/task-list-view.js';
 import './components/tags/tag-list-view.js';
@@ -180,10 +181,10 @@ export class AppShell extends LitElement {
     this.appStateCtrl = new AppStateController(this);
     this.collapsed = false;
     this.mobileDrawerOpen = false;
-    this.currentHash = window.location.hash || '#/calendar';
+    this.currentHash = window.location.hash || '#/now';
 
     this._onHashChange = () => {
-      this.currentHash = window.location.hash || '#/calendar';
+      this.currentHash = window.location.hash || '#/now';
     };
   }
 
@@ -202,16 +203,19 @@ export class AppShell extends LitElement {
   }
 
   _isRouteActive(path) {
-    const current = this.currentHash || '#/calendar';
-    if (path === '/' || path === '/calendar') {
-      return current === '#/' || current === '#/calendar' || current === '';
+    const current = this.currentHash || '#/now';
+    if (path === '/now') {
+      return current === '#/' || current === '#/now' || current === '';
     }
     return current === `#${path}`;
   }
 
   _renderRoute() {
-    const hash = this.currentHash || '#/calendar';
+    const hash = this.currentHash || '#/now';
 
+    if (hash === '#/calendar') {
+      return html`<crono-calendar-view></crono-calendar-view>`;
+    }
     if (hash === '#/tasks') {
       return html`<crono-task-list-view></crono-task-list-view>`;
     }
@@ -224,7 +228,7 @@ export class AppShell extends LitElement {
     if (hash === '#/settings') {
       return html`<crono-settings-view></crono-settings-view>`;
     }
-    return html`<crono-calendar-view></crono-calendar-view>`;
+    return html`<crono-now-view></crono-now-view>`;
   }
 
   render() {
@@ -240,6 +244,12 @@ export class AppShell extends LitElement {
           </div>
 
           <ul class="nav-list">
+            <li class="nav-item">
+              <a href="#/now" class="${this._isRouteActive('/now') ? 'active' : ''}">
+                <span>▶️</span>
+                ${this.collapsed ? '' : 'Now'}
+              </a>
+            </li>
             <li class="nav-item">
               <a href="#/calendar" class="${this._isRouteActive('/calendar') ? 'active' : ''}">
                 <span>📅</span>
@@ -300,6 +310,10 @@ export class AppShell extends LitElement {
 
         <!-- Bottom Nav Bar Mobile -->
         <nav class="bottom-nav">
+          <a href="#/now" class="${this._isRouteActive('/now') ? 'active' : ''}">
+            <span style="font-size: 18px;">▶️</span>
+            <span>Now</span>
+          </a>
           <a href="#/calendar" class="${this._isRouteActive('/calendar') ? 'active' : ''}">
             <span style="font-size: 18px;">📅</span>
             <span>Calendar</span>
