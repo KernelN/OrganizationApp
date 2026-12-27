@@ -123,7 +123,7 @@ function actionFor(name, args, data, blocks, view, now) {
     case 'moveDeadline': return actions.moveDeadline(state, args.task_id, now);
 
     case 'addTask': {
-      const task = buildTask({ title: args.title, priority: 0, duration_hours: args.minutes ? args.minutes / 60 : null }, generateULID(), now);
+      const task = buildTask({ title: args.title, priority: 0, duration_hours: args.minutes ? args.minutes / 60 : null, tag_ids: args.tag_id ? [args.tag_id] : [] }, generateULID(), now);
       return { label: 'Added', ops: [taskOp(task)], repack: false };
     }
     case 'saveTask': {

@@ -24,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -35,7 +36,7 @@ import java.time.LocalTime
 
 private val TABS = listOf("Now" to "⏱️", "Day" to "📅", "Tasks" to "✅", "More" to "⚙️")
 
-private val Colors = darkColorScheme(
+val Colors = darkColorScheme(
     primary = Color(0xFF6366F1), onPrimary = Color.White, primaryContainer = Color(0xFF34365E), onPrimaryContainer = Color.White,
     secondaryContainer = Color(0xFF2A2D3D), onSecondaryContainer = Color(0xFFE4E5F0),
     background = Color(0xFF121318), surface = Color(0xFF121318), onSurfaceVariant = Color(0xFFA2A4B4),
@@ -177,6 +178,16 @@ class MainActivity : ComponentActivity() {
                     FilledTonalButton(onClick = { openWeb("tasks") }) { Text("Full task editor") }
                     FilledTonalButton(onClick = { openWeb("history") }) { Text("History") }
                     FilledTonalButton(onClick = { openWeb("settings") }) { Text("Settings and backup") }
+                }
+            }
+            Panel {
+                Text("Add to home screen", style = MaterialTheme.typography.titleMedium)
+                Actions {
+                    for ((name, receiver) in listOf("Now" to NowWidgetReceiver::class.java, "Day" to DayWidgetReceiver::class.java, "To-do" to TodoWidgetReceiver::class.java)) {
+                        FilledTonalButton(onClick = {
+                            lifecycleScope.launch { GlanceAppWidgetManager(applicationContext).requestPinGlanceAppWidget(receiver) }
+                        }) { Text("$name widget") }
+                    }
                 }
             }
         }

@@ -3,7 +3,6 @@ package app.cronograma.mobile
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
-import androidx.glance.appwidget.updateAll
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -50,11 +49,18 @@ object Day {
         AppScope.launch { undoNow(context.applicationContext) }
     }
 
+    /** Undoes the last change, whether it was made on a screen or, maybe long ago, on a widget. */
     suspend fun undoNow(context: Context) {
-        val last = change.value ?: return
+        val inMemory = change.value?.undo
         change.value = null
-        withContext(Dispatchers.IO) { Store.get(context).write(last.undo) }
-        run(context, repack = true)
+        val undone = withContext(Dispatchers.IO) {
+            val store = Store.get(context)
+            val undo = inMemory ?: store.records().get("widget", "change")?.json()?.getJSONArray("undo") ?: return@withContext false
+            store.write(JSONArray().put(record("widget", "change", null)))
+            store.write(undo)
+            true
+        }
+        if (undone) run(context, repack = true)
     }
 
     /**
@@ -114,13 +120,16 @@ object Day {
                                     record(item.getString("collection"), item.getString("id"), item.opt("data"))
                                 })
                             )
+                            // Widgets offer the same undo, even after the app has been put away
+                            store.write(JSONArray().put(record("widget", "change", JSONObject()
+                                .put("label", change.value!!.label).put("undo", change.value!!.undo).put("at", System.currentTimeMillis()))))
                         }
                         Alerts.apply(context, output, due, acted = action != null)
                         Log.i(TAG, "action=$action changes=${ops.length()} total=${SystemClock.elapsedRealtime() - started}ms utcOffset=${output.getInt("utcOffsetMinutes")}")
                         break
                     }
                 }
-                NowWidget().updateAll(context)
+                updateWidgets(context)
             }
         }
         // Outside the lock: note what changed, with the time it happened, and send it when possible

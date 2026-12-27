@@ -69,12 +69,17 @@ Without touching the screen: `adb shell "am broadcast -n <package>/app.cronogram
 
 After the web app saves changes it calls the `notify` Edge Function (`supabase/functions/notify`), which pings the account's phones through Firebase; `Push.kt` then syncs. It needs `app/google-services.json` (not in git) and the steps at the end of `SUPABASE_SETUP.md`. Without them the app builds and syncs every 15 minutes.
 
+## Widgets
+
+Now, Day and To-do are in `Widgets.kt`, drawn from the same `view` as the screens. Buttons run the engine without opening the app; typing and choosing happen in `SheetActivity`, a sheet over the home screen. `TodoConfigActivity` picks each To-do widget's list.
+
+To try them without using a home screen (debug builds): `adb shell am start -n <package>/app.cronograma.mobile.DebugWidgetHost --es show now,day` (or `todo`), and allow it on the phone the first time.
+
 ## Testing without touching real data
 
 `gradlew.bat installDebug -Puitest` installs a second copy (`app.cronograma.mobile.uitest`) with its own empty database, beside the signed-in one. Uninstall it afterwards.
 
 ## Still to do
-- The Day and To-do widgets.
 - `USE_EXACT_ALARM` needs a declaration in Play Console (allowed for calendar and timer apps).
 - The package id `app.cronograma.mobile` becomes permanent on the first upload to Google Play.
 - The web screens load fonts from Google on the web; inside the app they fall back to the system font.

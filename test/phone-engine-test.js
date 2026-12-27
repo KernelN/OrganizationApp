@@ -122,5 +122,8 @@ assert(out.alerts.notice?.type === 'timer' && !out.alerts.timer, 'The end of a b
 out = act('extendEvent', { event_id: out.alerts.notice.event_id, minutes: 15 });
 assert(out.alerts.timer && out.view.now.current?.kind === 'break', '15 more minutes goes back to the break');
 
+out = act('addTask', { title: 'Tagged', tag_id: 'work' });
+assert(out.view.tasks.find(t => t.title === 'Tagged').tag_ids[0] === 'work', 'A task added from a tag list gets that tag');
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 process.exit(failed ? 1 : 0);
