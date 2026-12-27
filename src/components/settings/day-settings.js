@@ -32,7 +32,13 @@ export class CronoDaySettings extends LitElement {
   }
 
   _save(meal, changes) {
-    return appState.saveMealSlot({ ...meal, ...changes });
+    const next = { ...meal, ...changes };
+    if (changes.preferred_time && next.latest_time && next.preferred_time > next.latest_time) {
+      next.latest_time = next.preferred_time;
+    } else if (changes.latest_time && next.preferred_time && next.latest_time < next.preferred_time) {
+      next.latest_time = next.preferred_time;
+    }
+    return appState.saveMealSlot(next);
   }
 
   _addMeal() {

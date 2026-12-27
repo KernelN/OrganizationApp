@@ -265,7 +265,7 @@ export class CronoCalendarMonthView extends LitElement {
 
               <!-- Render Untagged Tasks -->
               ${(() => {
-                const untaggedBlocks = dayBlocks.filter(b => !renderedBlockIds.has(b.id));
+                const untaggedBlocks = dayBlocks.filter(b => !renderedBlockIds.has(b.id) && b.kind !== 'meal' && b.kind !== 'break');
                 if (untaggedBlocks.length === 0) return '';
                 return html`
                   <div class="month-untagged-box">

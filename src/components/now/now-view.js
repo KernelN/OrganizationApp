@@ -81,6 +81,7 @@ export class CronoNowView extends LitElement {
 
   _act(action, ...args) {
     this.chooser = '';
+    this.busyTitle = '';
     return appState.perform(action(appState.liveState(), ...args, new Date().toISOString()));
   }
 
@@ -150,6 +151,7 @@ export class CronoNowView extends LitElement {
 
     const session = block.session_id ? appState.sessions.find(s => s.id === block.session_id) : null;
     const event = block.event_id ? view.event : null;
+    const nextTask = view.upNext.find(b => !b.kind && !b.is_locked);
     return html`
       <div class="panel current">
         <h2>${this._name(block)}</h2>
@@ -159,7 +161,10 @@ export class CronoNowView extends LitElement {
             <button class="crono-btn crono-btn-primary" @click=${() => this._act(actions.adjustEvent, event, 0)}>Finish early</button>
             <button class="crono-btn crono-btn-secondary" @click=${() => this._act(actions.adjustEvent, event, -15)}>15 minutes less</button>
             <button class="crono-btn crono-btn-secondary" @click=${() => this._act(actions.adjustEvent, event, 15)}>15 minutes more</button>
-          ` : block.kind ? '' : html`
+          ` : block.kind ? html`
+            ${nextTask ? html`<button class="crono-btn crono-btn-primary" @click=${() => this._act(actions.startTask, nextTask)}>Start ${this._name(nextTask)} now</button>` : ''}
+            <button class="crono-btn crono-btn-secondary" @click=${() => this._act(actions.skipRest)}>Skip rest</button>
+          ` : html`
             <button class="crono-btn crono-btn-primary" @click=${() => this._act(actions.finishItem, session ? { session } : { block })}>Done</button>
             ${session ? html`
               <button class="crono-btn crono-btn-secondary" @click=${() => this._act(actions.moreTime, session, 15)}>More time</button>
@@ -266,11 +271,12 @@ export class CronoNowView extends LitElement {
     const fullness = share >= 85 ? 'A full day' : share >= 50 ? 'A steady day' : 'A light day';
     const list = items => items.map(b => `${this._name(b)} at ${formatHHMM(b.start)}`).join(', ');
 
+    const first = view.blocks.find(b => !b.kind) || view.blocks[0];
     return html`
       <div class="panel current">
         <p class="muted">Today starts with</p>
-        <h2>${this._name(tasks[0] || view.blocks[0])}</h2>
-        <p class="time-left">at ${formatHHMM((tasks[0] || view.blocks[0]).start)}</p>
+        <h2>${this._name(first)}</h2>
+        <p class="time-left">at ${formatHHMM(first.start)}</p>
         <p class="muted">${fullness}: ${formatDuration(planned / 60)} planned.</p>
         ${fixed.length ? html`<p class="muted">Fixed: ${list(fixed)}</p>` : ''}
         ${meals.length ? html`<p class="muted">Meals: ${list(meals)}</p>` : ''}
@@ -356,13 +362,14 @@ export class CronoNowView extends LitElement {
 
   render() {
     const view = describeNow(appState.schedule, { sessions: appState.sessions, events: appState.events }, new Date().toISOString());
+    const question = view.question && this._task(view.question.task_id) ? view.question : null;
     const focus = this.justOne && view.light && !view.light.closed;
 
     if (focus) {
       return html`
         <div class="column">
           ${this._renderChange()}
-          ${view.question ? this._renderQuestion(view.question) : this._renderCurrent(view)}
+          ${question ? this._renderQuestion(question) : this._renderCurrent(view)}
           <button class="fresh" @click=${() => (this.justOne = false)}>Show the whole day again</button>
         </div>
       `;
@@ -371,7 +378,7 @@ export class CronoNowView extends LitElement {
     return html`
       <div class="column">
         ${this._renderChange()}
-        ${view.question ? this._renderQuestion(view.question) : ''}
+        ${question ? this._renderQuestion(question) : ''}
         ${view.morning ? this._renderMorning(view) : html`${this._renderCurrent(view)}${this._renderNext(view)}`}
         ${this._renderShortfalls()}
         ${this._renderLight(view)}

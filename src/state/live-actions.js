@@ -7,7 +7,7 @@
  * laid out again instead of keeping blocks where they were.
  */
 import { advanceRecurrenceOccurrence, occurrenceId, formatDateISO, parseHHMMToMins, getDayName } from '../utils/date-utils.js';
-import { runningSession, activeEvent, lightDay } from '../engine/live-day.js';
+import { runningSession, activeEvent, lightDay, creditedMs } from '../engine/live-day.js';
 import { generateULID } from '../utils/ulid.js';
 
 const MINUTE = 60000;
@@ -31,6 +31,14 @@ function stopEverything(state, now) {
   const event = activeEvent(state.events, ms(now));
   if (event) ops.push(eventOp({ ...event, end: iso(now) }));
   return ops;
+}
+
+/** Clears any ended provisional blocks so missed work disappears on fresh start / close day. */
+function dismissUnanswered(state, now) {
+  const nowMs = ms(now);
+  return (state.sessions || [])
+    .filter(s => s.status === 'provisional' && !s.end && ms(s.planned_end) <= nowMs)
+    .map(s => sessionOp({ ...s, end: s.planned_end, status: 'skipped' }));
 }
 
 function newSession(block, start, plannedEnd) {
@@ -115,22 +123,31 @@ export function finishItem(state, { session, block }, now) {
 }
 
 export function moreTime(state, session, minutes, now) {
+  const ops = [];
+  const task = state.tasks.find(t => t.id === session.task_id);
+  const alreadyMs = creditedMs(state.sessions, session.item_key);
+  let plannedTotalMs;
+
   if (ms(session.planned_end) > ms(now)) {
-    return {
-      label: `${minutes} more minutes`,
-      ops: [sessionOp({ ...session, planned_end: iso(ms(session.planned_end) + minutes * MINUTE) })],
-      repack: true
-    };
-  }
-  // The block had ended: count it, and carry on from now
-  return {
-    label: `${minutes} more minutes`,
-    ops: [
+    const newEndMs = ms(session.planned_end) + minutes * MINUTE;
+    plannedTotalMs = alreadyMs + Math.max(0, newEndMs - ms(session.start));
+    ops.push(sessionOp({ ...session, planned_end: iso(newEndMs) }));
+  } else {
+    // The block had ended: count it, and carry on from now
+    plannedTotalMs = alreadyMs + Math.max(0, ms(session.planned_end) - ms(session.start)) + minutes * MINUTE;
+    ops.push(
       sessionOp({ ...session, end: session.planned_end, status: 'confirmed' }),
       sessionOp(newSession(session, now, ms(now) + minutes * MINUTE))
-    ],
-    repack: true
-  };
+    );
+  }
+
+  // Keep the extra time in the estimate for one-off tasks so an interruption won't drop it
+  const neededHours = Math.round((plannedTotalMs / 3600000) * 100) / 100;
+  if (task && !task.recurrence && neededHours > (task.duration_hours || 0)) {
+    ops.push(taskOp(task, { duration_hours: neededHours }, now));
+  }
+
+  return { label: `${minutes} more minutes`, ops, repack: true };
 }
 
 export function didNotStart(state, session, now) {
@@ -236,9 +253,16 @@ export function startFresh(state, now) {
   const event = { ...lightEvent(state, now, 'fresh_start', 0.5), rest_until: iso(ms(now) + restMinutes * MINUTE) };
   return {
     label: "Okay. Here's the rest of today.",
-    ops: [...stopEverything(state, now), ...skipTodaysRoutines(state, now), eventOp(event)],
+    ops: [...stopEverything(state, now), ...dismissUnanswered(state, now), ...skipTodaysRoutines(state, now), eventOp(event)],
     repack: true
   };
+}
+
+/** Ends the short breather after "Start fresh from now" early. */
+export function skipRest(state, now) {
+  const current = lightDay(state.events, formatDateISO(now));
+  if (!current || !current.rest_until) return null;
+  return { label: 'Ready to start', ops: [eventOp({ ...current, rest_until: iso(now) })], repack: true };
 }
 
 export function makeLighter(state, now) {
@@ -264,6 +288,7 @@ export function closeDay(state, now) {
     label: "That's it for today.",
     ops: [
       ...stopEverything(state, now),
+      ...dismissUnanswered(state, now),
       ...skipTodaysRoutines(state, now),
       eventOp({ ...current, budget_minutes: 0, closed: true })
     ],

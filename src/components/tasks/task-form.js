@@ -307,7 +307,7 @@ export class CronoTaskForm extends LitElement {
     this.descriptionTab = 'preview';
     this.pendingDependencies = [];
 
-    const dur = task.duration_hours || 1;
+    const dur = task.duration_hours ?? 0;
     this.durationHours = Math.floor(dur);
     this.durationMins = Math.round((dur - this.durationHours) * 60);
 
@@ -519,10 +519,14 @@ export class CronoTaskForm extends LitElement {
       };
     }
 
+    const durationHours = computedDuration > 0
+      ? computedDuration
+      : (this.scheduleMode === 'manual' ? 0.25 : null);
+
     const payload = {
       ...this.formData,
       priority: Number(this.formData.priority),
-      duration_hours: Math.max(0.01, computedDuration),
+      duration_hours: durationHours,
       alert_window_hours: this.formData.deadline ? computedAlert : null,
       deadline: this.formData.deadline ? new Date(this.formData.deadline).toISOString() : null,
       manual_schedule: manualSchedule,
@@ -671,7 +675,7 @@ export class CronoTaskForm extends LitElement {
           </div>
 
           <div class="form-group">
-            <label>Duration *</label>
+            <label>Duration (0 = Inbox)</label>
             <div class="unit-pair">
               <input
                 type="number"

@@ -641,7 +641,7 @@ function buildSchedule(tasks, tags, dependencies, settings, now, ulidGen, live) 
   if (light) {
     const since = new Date(light.start).getTime();
     const workedMs = sessions
-      .filter(s => s.status !== 'skipped' && new Date(s.start).getTime() >= since)
+      .filter(s => (s.status === 'confirmed' || s === running) && new Date(s.start).getTime() >= since)
       .reduce((sum, s) => sum + Math.max(0, new Date(s.end || s.planned_end).getTime() - new Date(s.start).getTime()), 0);
     lightSlotsLeft = light.closed ? 0 : Math.max(0, Math.floor((light.budget_minutes - workedMs / 60000) / (slotSizeHours * 60)));
     // Work due today is always planned, and uses up the allowance first

@@ -33,6 +33,14 @@ export class CronoCalendarEventBlock extends LitElement {
         transform: scale(1.01);
         box-shadow: var(--shadow-md);
       }
+      .block.reserve {
+        cursor: default;
+        border-style: dashed;
+      }
+      .block.reserve:hover {
+        transform: none;
+        box-shadow: none;
+      }
       .header {
         display: flex;
         align-items: center;
@@ -102,6 +110,7 @@ export class CronoCalendarEventBlock extends LitElement {
   }
 
   _onClick() {
+    if (this.block?.kind) return;
     this.dispatchEvent(new CustomEvent('crono-event-click', {
       detail: { block: this.block, task: this.task },
       bubbles: true,
@@ -112,14 +121,17 @@ export class CronoCalendarEventBlock extends LitElement {
   render() {
     if (!this.block || !this.task) return html``;
 
-    const baseColor = this.task.color || '#6366F1';
-    const bgRgba = hexToRgba(baseColor, 0.2);
+    const isReserve = Boolean(this.block.kind);
+    const baseColor = isReserve ? '#64748B' : (this.task.color || '#6366F1');
+    const bgRgba = hexToRgba(baseColor, isReserve ? 0.14 : 0.2);
     const borderLeftColor = baseColor;
 
     const isLocked = this.block.is_locked;
     const isRecurring = this.block.is_recurring || Boolean(this.task.recurrence);
     const isCatchup = this.block.is_catchup;
     const alertLevel = this.block.alert_level || 'none';
+    const reserveIcon = this.block.icon
+      || (this.block.kind === 'meal' ? '🍽️' : this.block.kind === 'break' ? '☕' : '📌');
 
     let alertClass = '';
     if (alertLevel === 'red') alertClass = 'alert-red-border';
@@ -130,14 +142,14 @@ export class CronoCalendarEventBlock extends LitElement {
 
     return html`
       <div
-        class="block ${alertClass}"
+        class="block ${alertClass} ${isReserve ? 'reserve' : ''}"
         style="background-color: ${bgRgba}; border-left: 4px solid ${borderLeftColor};"
         @click=${this._onClick}
       >
         <div class="header">
           <div class="title-with-icon">
             <span class="icons">
-              ${isLocked ? '🔒' : '🤖'}
+              ${isReserve ? reserveIcon : (isLocked ? '🔒' : '🤖')}
               ${isRecurring ? '🔄' : ''}
               ${isCatchup ? html`<span class="catchup-badge" title="Make-up Catch-up Session">⚡${this.block.accumulated_index || ''}</span>` : ''}
               ${alertLevel === 'orange' ? '⚠' : ''}

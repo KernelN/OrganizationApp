@@ -162,28 +162,42 @@ export function planReserves({ nowMs, horizonMs, live = {}, workWindows = {}, bu
       add({ id: `meal:${meal.id}:${dateStr}`, kind: 'meal', title: meal.name, icon: meal.icon, meal_slot_id: meal.id, start: iso(start), end: iso(start + length), listed });
     }
 
+    if (dateStr === today && light?.closed) continue;
     if (!breakPool || !breakPool.typical_minutes || !(breakPool.days || []).includes(dayIdx)) continue;
-    const windows = workWindows[['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'][dayIdx]] || [];
+    const windows = (workWindows[['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'][dayIdx]] || [])
+      .map(w => ({ start: parseHHMMToMins(w.start), end: parseHHMMToMins(w.end) }))
+      .sort((a, b) => a.start - b.start);
     if (windows.length === 0) continue;
 
     const typical = breakPool.typical_minutes;
     const total = Math.floor(breakPool.minutes_per_day / typical);
     let left = Math.floor((breakPool.minutes_per_day - breakMinutesTaken(events, dateStr)) / typical);
-    const first = Math.min(...windows.map(w => parseHHMMToMins(w.start)));
-    const last = Math.max(...windows.map(w => parseHHMMToMins(w.end)));
+    const first = windows[0].start;
+    const last = windows[windows.length - 1].end;
+    const snapIntoWindow = (startMs, lengthMs) => {
+      let cursor = startMs;
+      for (const w of windows) {
+        const wStart = atMinutes(day, w.start);
+        const wEnd = atMinutes(day, w.end);
+        if (cursor < wStart) cursor = wStart;
+        let clash = overlaps(cursor, cursor + lengthMs);
+        while (clash && cursor + lengthMs <= wEnd) {
+          cursor = Math.ceil(clash.endMs / GRID) * GRID;
+          clash = overlaps(cursor, cursor + lengthMs);
+        }
+        if (cursor + lengthMs <= wEnd) return cursor;
+      }
+      return null;
+    };
 
     // Positions are fixed for the day, so breaks do not drift as time passes
     for (let i = total; i >= 1 && left > 0; i--) {
       const target = first + ((last - first) * i) / (total + 1);
-      let start = atMinutes(day, Math.round(target / 15) * 15);
-      if (start < nowMs) break;
+      const rawStart = atMinutes(day, Math.round(target / 15) * 15);
+      if (rawStart < nowMs) break;
       const length = typical * MINUTE;
-      let clash = overlaps(start, start + length);
-      while (clash) {
-        start = Math.ceil(clash.endMs / GRID) * GRID;
-        clash = overlaps(start, start + length);
-      }
-      if (start + length > atMinutes(day, last)) continue;
+      const start = snapIntoWindow(rawStart, length);
+      if (start === null) continue;
       add({ id: `break:${dateStr}:${i}`, kind: 'break', title: 'Break', start: iso(start), end: iso(start + length), listed });
       left--;
     }
@@ -191,10 +205,15 @@ export function planReserves({ nowMs, horizonMs, live = {}, workWindows = {}, bu
     // Unused minutes whose position has passed stay reserved at the end of the day
     for (let extra = 1; left > 0; extra++) {
       const length = typical * MINUTE;
-      let start = atMinutes(day, last) - length;
-      while (start >= nowMs && overlaps(start, start + length)) start -= GRID;
-      if (start < nowMs || start < atMinutes(day, first)) break;
-      add({ id: `break:${dateStr}:end${extra}`, kind: 'break', title: 'Break', start: iso(start), end: iso(start + length), listed });
+      let placed = null;
+      for (let wIdx = windows.length - 1; wIdx >= 0 && placed === null; wIdx--) {
+        const wStart = atMinutes(day, windows[wIdx].start);
+        let start = atMinutes(day, windows[wIdx].end) - length;
+        while (start >= nowMs && start >= wStart && overlaps(start, start + length)) start -= GRID;
+        if (start >= nowMs && start >= wStart) placed = start;
+      }
+      if (placed === null) break;
+      add({ id: `break:${dateStr}:end${extra}`, kind: 'break', title: 'Break', start: iso(placed), end: iso(placed + length), listed });
       left--;
     }
   }

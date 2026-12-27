@@ -221,5 +221,66 @@ console.log('--- Testing the live day ---');
   assert(startOf(dedicated, 'FREE') === '12:00', 'Dedicated windows stay exclusive');
 }
 
+// ── Phase 2 review regressions ──
+{
+  // 1. Start fresh & closeDay clear ended unanswered prompts, and closeDay drops today's break pool
+  const w = world([task('A', { duration_hours: 1 }), task('B', { duration_hours: 1 })], { breakPool: SETTINGS.break_pool });
+  w.compute(at('09:00'));
+  w.apply(actions.adoptPlannedBlock(w, at('09:00')));
+  let s = w.compute(at('10:05'), false);
+  assert(describeNow(s, w, at('10:05')).question?.task_id === 'A', 'Ended block prompts before fresh start');
+  w.apply(actions.startFresh(w, at('10:05')));
+  s = w.compute(at('10:05'));
+  assert(describeNow(s, w, at('10:05')).question === null, 'Start fresh clears unanswered missed block prompt');
+  w.apply(actions.skipRest(w, at('10:05')));
+  s = w.compute(at('10:05'));
+  assert(!s.blocks.some(b => b.id.startsWith('rest:')), 'Skip rest ends the fresh-start breather immediately');
+
+  w.apply(actions.closeDay(w, at('10:05')));
+  s = w.compute(at('10:05'));
+  assert(!s.blocks.some(b => b.kind === 'break' && new Date(b.start).getDate() === 10), 'Closed day has no planned breaks left today');
+
+  // 2. Unanswered provisional sessions after fresh start do not eat the light-day budget
+  const w2 = world([task('A', { duration_hours: 1 }), task('B', { duration_hours: 1 })]);
+  w2.compute(at('13:00'));
+  w2.apply(actions.startFresh(w2, at('13:00')));
+  w2.apply(actions.skipRest(w2, at('13:00')));
+  w2.compute(at('13:00'));
+  w2.apply(actions.adoptPlannedBlock(w2, at('13:00')));
+  const s2 = w2.compute(at('14:05'), false);
+  const mins2 = s2.blocks.filter(b => new Date(b.start).getDate() === 10 && !b.kind).reduce((sum, b) => sum + (new Date(b.end) - new Date(b.start)) / 60000, 0);
+  assert(mins2 >= 60, `Unanswered provisional session does not drain light-day budget (got ${mins2}m)`);
+
+  // 3. "More time" beyond original estimate is preserved if interrupted
+  const w3 = world([task('A', { duration_hours: 1 })]);
+  w3.compute(at('09:00'));
+  w3.apply(actions.adoptPlannedBlock(w3, at('09:00')));
+  w3.apply(actions.moreTime(w3, w3.sessions[0], 30, at('09:50')));
+  w3.apply(actions.somethingCameUp(w3, { minutes: 30 }, at('10:00')));
+  const s3 = w3.compute(at('10:00'));
+  assert(blocksOf(s3, 'A').length === 1 && hhmm(blocksOf(s3, 'A')[0].start) === '10:30',
+    'Extra time from "More time" is rescheduled after an interruption');
+
+  // 4. Split work windows never place breaks in the non-working gap
+  const splitSettings = {
+    ...SETTINGS,
+    work_windows: {
+      ...SETTINGS.work_windows,
+      monday: [{ start: '09:00', end: '12:00' }, { start: '14:00', end: '17:00' }]
+    },
+    break_pool: { minutes_per_day: 30, typical_minutes: 15, days: [0] }
+  };
+  const s4 = computeSchedule([task('A', { duration_hours: 4 })], [], [], splitSettings, at('09:00'), undefined, {
+    breakPool: splitSettings.break_pool
+  });
+  const monBreaks = s4.blocks.filter(b => b.kind === 'break' && new Date(b.start).getDate() === 10);
+  const inGap = monBreaks.some(b => {
+    const startM = new Date(b.start).getHours() * 60 + new Date(b.start).getMinutes();
+    const endM = new Date(b.end).getHours() * 60 + new Date(b.end).getMinutes();
+    return startM < 14 * 60 && endM > 12 * 60;
+  });
+  assert(monBreaks.length === 2 && !inGap, 'Split work windows keep breaks outside the non-working gap');
+}
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

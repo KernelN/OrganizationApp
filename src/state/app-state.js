@@ -190,12 +190,12 @@ class AppState {
       const before = this.schedule.blocks || [];
       const ops = await this._write(result.ops);
       this.lastChange = { label: result.label, ops, moved: [] };
-      this._diffAfter = { blocks: before, requestId: this._requestId + 1 };
       if (ops.some(op => op.collection === 'tasks' && op.after.status === 'completed')) {
         await this.dal.pruneHistory();
         this.tasks = await this.dal.getTasks();
       }
       this._activeEventId = activeEvent(this.events, Date.now())?.id || null;
+      this._diffAfter = { blocks: before, requestId: this._requestId + 1 };
       await this.triggerRecompute({ repack: result.repack, adopt: false });
       this.debounceSync();
       this.notify();
@@ -215,6 +215,7 @@ class AppState {
     }
     this.tasks = await this.dal.getTasks();
     await this._loadLiveRecords();
+    this._activeEventId = activeEvent(this.events, Date.now())?.id || null;
     await this.triggerRecompute({ repack: true, adopt: false });
     this.debounceSync();
     this.notify();
@@ -276,12 +277,16 @@ class AppState {
     }
   }
 
-  /** Ends work in progress on a task that was completed or removed elsewhere. */
+  /** Ends work in progress or unanswered prompts on a task completed or removed elsewhere. */
   async _closeSessions(taskId, status) {
     const now = new Date().toISOString();
     const ops = this.sessions
-      .filter(s => s.task_id === taskId && !s.end && s.status !== 'skipped' && s.planned_end > now)
-      .map(s => ({ collection: 'work_sessions', id: s.id, after: { ...s, end: now, status } }));
+      .filter(s => s.task_id === taskId && !s.end && s.status !== 'skipped')
+      .map(s => ({
+        collection: 'work_sessions',
+        id: s.id,
+        after: { ...s, end: s.planned_end < now ? s.planned_end : now, status }
+      }));
     await this._write(ops);
   }
 
