@@ -4,6 +4,7 @@ import './cloud-settings.js';
 import { cloud } from '../../state/cloud.js';
 import { sharedStyles } from '../../styles/shared-styles.js';
 import { appState, AppStateController } from '../../state/app-state.js';
+import { saveFile } from '../../utils/save-file.js';
 import { VercelSync } from '../../data/vercel-sync.js';
 import { eventBus } from '../../state/event-bus.js';
 import '../shared/color-picker.js';
@@ -253,9 +254,6 @@ export class CronoSettingsView extends LitElement {
     try {
       const data = await appState.exportAllData();
       const jsonStr = JSON.stringify(data, null, 2);
-      const blob = new Blob([jsonStr], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-
       const d = new Date();
       const yyyy = d.getFullYear();
       const mm = String(d.getMonth() + 1).padStart(2, '0');
@@ -264,15 +262,9 @@ export class CronoSettingsView extends LitElement {
       const min = String(d.getMinutes()).padStart(2, '0');
       const filename = `cronograma-backup-${yyyy}-${mm}-${dd}-${hh}${min}.json`;
 
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      saveFile(filename, jsonStr, 'application/json');
 
-      eventBus.emit('toast:show', { message: 'Backup exported successfully.', type: 'success' });
+      eventBus.emit('toast:show', { message: appState.embedded ? 'Backup ready to share.' : 'Backup exported successfully.', type: 'success' });
     } catch (err) {
       eventBus.emit('toast:show', { message: `Export failed: ${err.message}`, type: 'error' });
     }
@@ -335,7 +327,7 @@ export class CronoSettingsView extends LitElement {
     const syncConfig = this.settings.vercel_sync || {};
 
     return html`
-      <h2 style="margin: 0; font-size: 18px;">Settings</h2>
+      ${appState.embedded ? '' : html`<h2 style="margin: 0; font-size: 18px;">Settings</h2>`}
 
       <div class="section-card">
         <h3 class="section-title">🍽️ Meals & Breaks</h3>
@@ -455,6 +447,7 @@ export class CronoSettingsView extends LitElement {
         </div>
       </div>
 
+      ${appState.embedded ? '' : html`
       <div class="section-card">
         <h3 class="section-title">☁️ Cloud Sync</h3>
         <crono-cloud-settings></crono-cloud-settings>
@@ -538,6 +531,7 @@ export class CronoSettingsView extends LitElement {
           </div>
         ` : ''}
       </div>
+      `}
 
       <!-- Backup & Data Management (Import / Export) -->
       <div class="section-card">
@@ -563,7 +557,9 @@ export class CronoSettingsView extends LitElement {
           </button>
         </div>
         <span style="font-size: 11px; color: var(--text-secondary);">
-          Note: Importing a backup replaces local data in-place and does <strong>not</strong> auto-push to the cloud. You can push manually using the sync button above when ready.
+          ${appState.embedded
+            ? 'Restoring a backup replaces what is on this phone and signs it out, so nothing is sent until you sign in again.'
+            : html`Note: Importing a backup replaces local data in-place and does <strong>not</strong> auto-push to the cloud. You can push manually using the sync button above when ready.`}
         </span>
       </div>
 
@@ -579,7 +575,9 @@ export class CronoSettingsView extends LitElement {
       <crono-confirm-dialog
         .open=${this.confirmImportOpen}
         title="Restore from Backup File"
-        message="This will replace all your current tasks, tags, dependencies, time logs, and settings with data from the selected backup file. It will NOT be pushed to the cloud until you manually click Push. Are you sure?"
+        message=${appState.embedded
+          ? 'This will replace everything on this phone with the backup, and sign the phone out. Are you sure?'
+          : 'This will replace all your current tasks, tags, dependencies, time logs, and settings with data from the selected backup file. It will NOT be pushed to the cloud until you manually click Push. Are you sure?'}
         confirm-text="Overwrite & Restore"
         @crono-confirm=${this._confirmImport}
         @crono-cancel=${() => { this.confirmImportOpen = false; this.pendingImportData = null; }}

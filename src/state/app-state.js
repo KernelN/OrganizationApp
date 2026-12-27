@@ -380,6 +380,7 @@ class AppState {
   }
 
   debounceSync() {
+    if (this.embedded) return;
     cloud.changed();
     if (this.syncDebounceTimer) clearTimeout(this.syncDebounceTimer);
     this.syncDebounceTimer = setTimeout(async () => {
@@ -677,6 +678,8 @@ class AppState {
       // Persist all imported data to IndexedDB (also clears sync_state)
       await this.dal.importAll(data);
       cloud.disconnected();
+      // Signed in, the phone would link again by itself and merge the account back in
+      if (this.embedded) window.CronoAndroid.signOut();
 
       // Refresh in-memory reactive state from DAL
       this.settings = await this.dal.getSettings();
@@ -705,7 +708,7 @@ class AppState {
 
       // NOTE: We deliberately do NOT call this.debounceSync() here, ensuring no auto-push
       eventBus.emit('toast:show', {
-        message: 'Backup imported successfully. Cloud sync was not triggered.',
+        message: this.embedded ? 'Backup restored. Sign in again under More to sync.' : 'Backup imported successfully. Cloud sync was not triggered.',
         type: 'success'
       });
 

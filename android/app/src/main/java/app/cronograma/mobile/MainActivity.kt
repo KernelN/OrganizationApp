@@ -152,6 +152,8 @@ class MainActivity : ComponentActivity() {
                 Actions {
                     FilledTonalButton(onClick = { openWeb("tags") }) { Text("Tags") }
                     FilledTonalButton(onClick = { openWeb("tasks") }) { Text("Full task editor") }
+                    FilledTonalButton(onClick = { openWeb("history") }) { Text("History") }
+                    FilledTonalButton(onClick = { openWeb("settings") }) { Text("Settings and backup") }
                 }
             }
         }

@@ -57,12 +57,13 @@ adb shell am broadcast -n app.cronograma.mobile/.DebugCloudReceiver --es url htt
 
 Now, Day, Tasks and More are native (`*Screen.kt`, `TaskSheet.kt`). They only show what the engine's `view` says (`src/android/engine-entry.js`, read by `Model.kt`) and send a button's name back with `Day.press`. What a button does is decided in JavaScript, mostly by the web's own `live-actions.js`, and checked by `test/phone-engine-test.js`.
 
+Tags, the full task editor, history and settings are the web's own screens in a WebView (`WebScreenActivity.kt`), opened from More. Files leave through Android's share sheet (`src/utils/save-file.js`) and come back through its file picker. Restoring a backup signs the phone out, so the account isn't merged over it.
+
 ## Testing without touching real data
 
 `gradlew.bat installDebug -Puitest` installs a second copy (`app.cronograma.mobile.uitest`) with its own empty database, beside the signed-in one. Uninstall it afterwards.
 
 ## Still to do
-- History, settings, export and backup from inside the app. Export and import need Android's share sheet and file picker.
 - Alarms, notifications and the rest of the widgets.
 - The package id `app.cronograma.mobile` becomes permanent on the first upload to Google Play.
 - The web screens load fonts from Google on the web; inside the app they fall back to the system font.

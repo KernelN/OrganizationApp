@@ -4,6 +4,7 @@ import { appState, AppStateController } from '../../state/app-state.js';
 import { eventBus } from '../../state/event-bus.js';
 import { getTagDepth } from '../../utils/validators.js';
 import { generateTasksPrintDocument, getTreeOrderedTags } from '../../utils/task-printer.js';
+import { saveFile } from '../../utils/save-file.js';
 
 /**
  * <crono-task-print-dialog> — Modal dialog for filtering, formatting, copying, and exporting tasks.
@@ -316,15 +317,8 @@ export class CronoTaskPrintDialog extends LitElement {
     const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
     const filename = `cronograma-tasks-${dateStr}.${extension}`;
 
-    const blob = new Blob([doc], { type: mimeType });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    saveFile(filename, doc, mimeType);
+    if (appState.embedded) return;
 
     eventBus.emit('toast:show', { message: `Downloaded ${filename}`, type: 'success' });
   }
@@ -513,7 +507,7 @@ export class CronoTaskPrintDialog extends LitElement {
                 Close
               </button>
               <button class="crono-btn crono-btn-secondary" @click=${this._downloadFile}>
-                💾 Download (.${this.useMarkdown ? 'md' : 'txt'})
+                ${appState.embedded ? '📤 Share' : '💾 Download'} (.${this.useMarkdown ? 'md' : 'txt'})
               </button>
               <button class="crono-btn crono-btn-primary" @click=${this._copyToClipboard}>
                 📋 ${this.copied ? 'Copied!' : 'Copy to Clipboard'}
