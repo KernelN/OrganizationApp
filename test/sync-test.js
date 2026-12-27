@@ -1,5 +1,5 @@
 import net from 'node:net';
-import handler from '../api/sync.js';
+import handler, { closeRedisClient } from '../api/sync.js';
 
 let passed = 0;
 let failed = 0;
@@ -139,44 +139,99 @@ async function runTests() {
   // Test 6: TCP Redis Server Integration (ioredis)
   {
     const tcpStore = new Map();
-    const mockTcpRedisServer = net.createServer((socket) => {
-      let buffer = '';
-      socket.on('data', (chunk) => {
-        buffer += chunk.toString();
-        // Respond to RESP commands
-        while (buffer.length > 0) {
-          if (buffer.startsWith('*1\r\n$4\r\nping\r\n') || buffer.startsWith('*1\r\n$4\r\nPING\r\n') || buffer.toUpperCase().includes('PING')) {
-            socket.write('+PONG\r\n');
-            buffer = '';
+    const activeSockets = new Set();
+
+    /**
+     * Minimal RESP array parser that extracts complete commands from a buffer.
+     * Returns { commands: Array<Array<string>>, rest: string }.
+     */
+    function parseRespCommands(buf) {
+      const commands = [];
+      let offset = 0;
+
+      while (offset < buf.length) {
+        if (buf[offset] !== '*') {
+          // Inline command fallback
+          const nl = buf.indexOf('\r\n', offset);
+          if (nl === -1) break;
+          commands.push(buf.slice(offset, nl).trim().split(/\s+/));
+          offset = nl + 2;
+          continue;
+        }
+
+        const firstNl = buf.indexOf('\r\n', offset);
+        if (firstNl === -1) break;
+        const count = parseInt(buf.slice(offset + 1, firstNl), 10);
+        let pos = firstNl + 2;
+        const args = [];
+        let incomplete = false;
+
+        for (let i = 0; i < count; i++) {
+          if (pos >= buf.length || buf[pos] !== '$') {
+            incomplete = true;
             break;
           }
-          if (buffer.toUpperCase().includes('SET')) {
-            const lines = buffer.split('\r\n');
-            // Format: *3\r\n$3\r\nSET\r\n$<len>\r\n<key>\r\n$<len>\r\n<val>\r\n
-            const key = lines[4];
-            const val = lines[6];
-            if (key && val) {
-              tcpStore.set(key, val);
-              socket.write('+OK\r\n');
-              buffer = '';
-              break;
-            }
+          const lenNl = buf.indexOf('\r\n', pos);
+          if (lenNl === -1) {
+            incomplete = true;
+            break;
           }
-          if (buffer.toUpperCase().includes('GET')) {
-            const lines = buffer.split('\r\n');
-            const key = lines[4];
-            if (key) {
-              const val = tcpStore.get(key);
-              if (val) {
-                socket.write(`$${Buffer.byteLength(val)}\r\n${val}\r\n`);
-              } else {
-                socket.write('$-1\r\n');
-              }
-              buffer = '';
-              break;
-            }
+          const byteLen = parseInt(buf.slice(pos + 1, lenNl), 10);
+          const dataStart = lenNl + 2;
+          // Use Buffer for accurate byte-length slicing
+          const remainingBuf = Buffer.from(buf.slice(dataStart), 'utf8');
+          if (remainingBuf.length < byteLen + 2) {
+            incomplete = true;
+            break;
           }
-          break;
+          const argStr = remainingBuf.subarray(0, byteLen).toString('utf8');
+          args.push(argStr);
+          pos = dataStart + argStr.length + 2;
+        }
+
+        if (incomplete) break;
+        commands.push(args);
+        offset = pos;
+      }
+
+      return { commands, rest: buf.slice(offset) };
+    }
+
+    const mockTcpRedisServer = net.createServer((socket) => {
+      activeSockets.add(socket);
+      socket.on('close', () => activeSockets.delete(socket));
+
+      let buffer = '';
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        const { commands, rest } = parseRespCommands(buffer);
+        buffer = rest;
+
+        for (const args of commands) {
+          const cmd = (args[0] || '').toUpperCase();
+          if (cmd === 'PING') {
+            socket.write('+PONG\r\n');
+          } else if (cmd === 'INFO') {
+            const info = 'redis_version:7.0.0\r\nloading:0\r\n';
+            socket.write(`$${Buffer.byteLength(info)}\r\n${info}\r\n`);
+          } else if (cmd === 'CLIENT' || cmd === 'HELLO' || cmd === 'COMMAND' || cmd === 'SELECT') {
+            socket.write('+OK\r\n');
+          } else if (cmd === 'QUIT') {
+            socket.write('+OK\r\n');
+            socket.end();
+          } else if (cmd === 'SET' && args.length >= 3) {
+            tcpStore.set(args[1], args[2]);
+            socket.write('+OK\r\n');
+          } else if (cmd === 'GET' && args.length >= 2) {
+            const val = tcpStore.get(args[1]);
+            if (val !== undefined) {
+              socket.write(`$${Buffer.byteLength(val)}\r\n${val}\r\n`);
+            } else {
+              socket.write('$-1\r\n');
+            }
+          } else {
+            socket.write('+OK\r\n');
+          }
         }
       });
     });
@@ -187,42 +242,46 @@ async function runTests() {
     process.env.REDIS_URL = `redis://127.0.0.1:${tcpPort}`;
     process.env.VERCEL = '1';
 
-    // 6a: Ping TCP Redis
-    const { req: pingReq, res: pingRes } = createMockReqRes({
-      method: 'GET',
-      headers: { authorization: 'Bearer crono_tcp_test_key' },
-      query: { action: 'ping' }
-    });
-    await handler(pingReq, pingRes);
-    assert(pingRes.getStatusCode() === 200, 'Ping succeeds with TCP REDIS_URL');
-    assert(pingRes.getData()?.provider.includes('Redis Cloud (Online)'), 'Provider reports Redis Cloud (Online)');
+    try {
+      // 6a: Ping TCP Redis
+      const { req: pingReq, res: pingRes } = createMockReqRes({
+        method: 'GET',
+        headers: { authorization: 'Bearer crono_tcp_test_key' },
+        query: { action: 'ping' }
+      });
+      await handler(pingReq, pingRes);
+      assert(pingRes.getStatusCode() === 200, 'Ping succeeds with TCP REDIS_URL');
+      assert(pingRes.getData()?.provider.includes('Redis Cloud (Online)'), 'Provider reports Redis Cloud (Online)');
 
-    // 6b: Push via TCP Redis
-    const tcpPayload = {
-      tasks: [{ id: '01TCP1', title: 'TCP Task via REDIS_URL' }],
-      tags: [{ id: '01TAG_TCP', name: 'RedisCloud' }],
-      dependencies: [],
-      time_logs: [],
-      settings: { accent_color: '#6366F1' }
-    };
-    const { req: pushReq, res: pushRes } = createMockReqRes({
-      method: 'POST',
-      headers: { authorization: 'Bearer crono_tcp_test_key' },
-      body: tcpPayload
-    });
-    await handler(pushReq, pushRes);
-    assert(pushRes.getStatusCode() === 200, 'Push via TCP REDIS_URL succeeds');
+      // 6b: Push via TCP Redis
+      const tcpPayload = {
+        tasks: [{ id: '01TCP1', title: 'TCP Task via REDIS_URL' }],
+        tags: [{ id: '01TAG_TCP', name: 'RedisCloud' }],
+        dependencies: [],
+        time_logs: [],
+        settings: { accent_color: '#6366F1' }
+      };
+      const { req: pushReq, res: pushRes } = createMockReqRes({
+        method: 'POST',
+        headers: { authorization: 'Bearer crono_tcp_test_key' },
+        body: tcpPayload
+      });
+      await handler(pushReq, pushRes);
+      assert(pushRes.getStatusCode() === 200, 'Push via TCP REDIS_URL succeeds');
 
-    // 6c: Pull via TCP Redis
-    const { req: pullReq, res: pullRes } = createMockReqRes({
-      method: 'GET',
-      headers: { authorization: 'Bearer crono_tcp_test_key' }
-    });
-    await handler(pullReq, pullRes);
-    assert(pullRes.getStatusCode() === 200, 'Pull via TCP REDIS_URL succeeds');
-    assert(pullRes.getData()?.data?.tasks?.[0]?.title === 'TCP Task via REDIS_URL', 'Retrieved task matches pushed TCP data');
-
-    mockTcpRedisServer.close();
+      // 6c: Pull via TCP Redis
+      const { req: pullReq, res: pullRes } = createMockReqRes({
+        method: 'GET',
+        headers: { authorization: 'Bearer crono_tcp_test_key' }
+      });
+      await handler(pullReq, pullRes);
+      assert(pullRes.getStatusCode() === 200, 'Pull via TCP REDIS_URL succeeds');
+      assert(pullRes.getData()?.data?.tasks?.[0]?.title === 'TCP Task via REDIS_URL', 'Retrieved task matches pushed TCP data');
+    } finally {
+      await closeRedisClient();
+      for (const s of activeSockets) s.destroy();
+      await new Promise(resolve => mockTcpRedisServer.close(resolve));
+    }
   }
 
   console.log(`\n=== TEST SUMMARY: ${passed} Passed, ${failed} Failed ===`);

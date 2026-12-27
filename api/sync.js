@@ -49,6 +49,21 @@ function getRedisClient() {
 }
 
 /**
+ * Closes and resets the singleton ioredis client (used in tests and graceful shutdown).
+ */
+export async function closeRedisClient() {
+  if (redisClient) {
+    const client = redisClient;
+    redisClient = null;
+    try {
+      await client.quit();
+    } catch {
+      client.disconnect();
+    }
+  }
+}
+
+/**
  * Safely parses data returned from Redis or local store,
  * handling double-encoded strings from earlier versions.
  */
