@@ -46,4 +46,7 @@ export class DataAccessLayer {
   async saveRecord(store, record) { throw new Error('Not implemented'); }
   async removeRecord(store, id) { throw new Error('Not implemented'); }
   async pruneHistory() { throw new Error('Not implemented'); }
+
+  /* ── Cloud Sync ── */
+  async transactSync(fn) { throw new Error('Not implemented'); }
 }

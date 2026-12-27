@@ -467,6 +467,9 @@ class AppState {
       await this._closeSessions(id, 'confirmed');
       const idx = this.tasks.findIndex(t => t.id === id);
       if (idx !== -1) this.tasks[idx] = completed;
+      if (completed.recurrence) {
+        this.occurrences = await this.dal.listRecords('occurrences');
+      }
       this.triggerRecompute({ repack: true });
       this.debounceSync();
       this.notify();
@@ -614,6 +617,7 @@ class AppState {
     try {
       await this.dal.deleteTimeLog(id);
       this.timeLogs = this.timeLogs.filter(l => l.id !== id);
+      this.debounceSync();
       this.notify();
     } catch (err) {
       eventBus.emit('toast:show', { message: err.message, type: 'error' });
@@ -667,8 +671,9 @@ class AppState {
         this.syncDebounceTimer = null;
       }
 
-      // Persist all imported data to IndexedDB
+      // Persist all imported data to IndexedDB (also clears sync_state)
       await this.dal.importAll(data);
+      cloud.disconnected();
 
       // Refresh in-memory reactive state from DAL
       this.settings = await this.dal.getSettings();

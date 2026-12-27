@@ -22,6 +22,7 @@ export class CronoCloudSettings extends LitElement {
 
   static properties = {
     preview: { state: true },
+    previewError: { state: true },
     counts: { state: true },
     busy: { state: true },
     emailSent: { state: true }
@@ -34,6 +35,8 @@ export class CronoCloudSettings extends LitElement {
     this.key = config?.key || '';
     this.email = '';
     this.preview = null;
+    this.previewError = '';
+    this._loadingPreview = false;
     this.counts = null;
     this.busy = false;
     this.emailSent = false;
@@ -41,12 +44,38 @@ export class CronoCloudSettings extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
-    this._unsubscribe = eventBus.on('cloud:status', () => this.requestUpdate());
+    this._unsubscribe = eventBus.on('cloud:status', () => {
+      if (cloud.status !== 'choose') {
+        this.preview = null;
+        this.previewError = '';
+      }
+      this.requestUpdate();
+    });
   }
 
   disconnectedCallback() {
     this._unsubscribe?.();
     super.disconnectedCallback();
+  }
+
+  updated() {
+    if (cloud.status === 'choose' && cloud.user && cloud.engine && !this.preview && !this.previewError && !this._loadingPreview) {
+      this._loadPreview();
+    }
+  }
+
+  async _loadPreview() {
+    if (this._loadingPreview || !cloud.user || !cloud.engine) return;
+    this._loadingPreview = true;
+    this.previewError = '';
+    try {
+      this.preview = await cloud.engine.preview(cloud.user.id);
+    } catch (err) {
+      this.previewError = err.message || 'Could not reach cloud.';
+      eventBus.emit('toast:show', { message: this.previewError, type: 'error' });
+    } finally {
+      this._loadingPreview = false;
+    }
   }
 
   async _run(task) {
@@ -89,8 +118,15 @@ export class CronoCloudSettings extends LitElement {
   }
 
   _renderConnect() {
+    if (this.previewError) {
+      return html`
+        <p class="muted">Could not check cloud data: ${this.previewError}</p>
+        <div class="row">
+          <button class="crono-btn crono-btn-secondary" ?disabled=${this.busy} @click=${() => this._loadPreview()}>Try again</button>
+        </div>
+      `;
+    }
     if (!this.preview) {
-      this._run(async () => { this.preview = await cloud.engine.preview(cloud.user.id); });
       return html`<p class="muted">Looking at your cloud data…</p>`;
     }
     const { cloudTasks, localTasks } = this.preview;
@@ -134,7 +170,7 @@ export class CronoCloudSettings extends LitElement {
       `}
       ${this._renderCounts()}
       <div class="row">
-        <button class="crono-btn crono-btn-icon" ?disabled=${this.busy} @click=${() => this._run(async () => { this.preview = null; this.counts = null; await cloud.signOut(); })}>Sign out (keeps data on this device)</button>
+        <button class="crono-btn crono-btn-icon" ?disabled=${this.busy} @click=${() => this._run(async () => { this.preview = null; this.previewError = ''; this.counts = null; await cloud.signOut(); })}>Sign out (keeps data on this device)</button>
       </div>
     `;
   }

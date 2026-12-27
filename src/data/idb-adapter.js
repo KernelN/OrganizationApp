@@ -5,7 +5,7 @@ import { generateULID } from '../utils/ulid.js';
 import { CycleDetectedError } from '../utils/errors.js';
 import { detectCycleFromDependencies } from '../engine/dependency-resolver.js';
 import { advanceRecurrenceOccurrence, occurrenceId } from '../utils/date-utils.js';
-import { catchupId } from '../engine/routine-state.js';
+import { catchupId, routineBase, keepsBase } from '../engine/routine-state.js';
 import { COLLECTIONS, LOCAL_SETTINGS, emptySyncState, keyOf } from './cloud-sync.js';
 import { getTagAncestors, getTagDescendants, getNearestActiveAncestor } from '../utils/validators.js';
 
@@ -172,6 +172,9 @@ export class IndexedDBAdapter extends DataAccessLayer {
       parent_task_id: taskData.parent_task_id || null,
       accumulated_count: taskData.accumulated_count || 0
     };
+    if (task.recurrence && !task.recurrence.base) {
+      task.recurrence = { ...task.recurrence, base: routineBase(task, now) };
+    }
 
     const db = await this.dbPromise;
     await db.put('tasks', task);
@@ -185,12 +188,20 @@ export class IndexedDBAdapter extends DataAccessLayer {
       throw new Error(`Task with id ${id} not found`);
     }
 
+    const now = new Date().toISOString();
     const updated = {
       ...existing,
       ...updates,
       id,
-      updated_at: new Date().toISOString()
+      updated_at: now
     };
+    if (updated.recurrence && !updated.recurrence.base) {
+      // Keep the counting baseline when non-recurrence fields (title, tags, etc.) are edited
+      const base = keepsBase(existing.recurrence, updated.recurrence)
+        ? existing.recurrence.base
+        : routineBase(updated, now);
+      updated.recurrence = { ...updated.recurrence, base };
+    }
     validateTask(updated);
 
     await db.put('tasks', updated);

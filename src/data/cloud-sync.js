@@ -123,6 +123,7 @@ export class CloudSync {
     this.remote = remote;
     this.clock = clock;
     this._running = null;
+    this._gen = 0;
   }
 
   /** Notes local changes in the queue. Cheap; call it after every save so edit times are right. */
@@ -156,6 +157,8 @@ export class CloudSync {
    *   can't overwrite real data with its starting meals and settings.
    */
   async link(userId, mode = 'merge') {
+    this._gen++;
+    if (this._running) await this._running.catch(() => {});
     const rows = await this._pullAll(0);
     await this.local.transact(snapshot => {
       const state = { ...emptySyncState(), userId };
@@ -186,19 +189,22 @@ export class CloudSync {
     return this.sync();
   }
 
-  unlink() {
+  async unlink() {
+    this._gen++;
+    if (this._running) await this._running.catch(() => {});
     return this.local.transact(() => ({ state: emptySyncState() }));
   }
 
   /** Sends the queue and brings in changes. Calls made while one is running share it. */
   sync() {
     if (!this._running) {
-      this._running = this._sync().finally(() => { this._running = null; });
+      const gen = this._gen;
+      this._running = this._sync(gen).finally(() => { this._running = null; });
     }
     return this._running;
   }
 
-  async _sync() {
+  async _sync(gen) {
     let changed = 0;
     const apply = rows => this.local.transact(snapshot => {
       const { puts, deletes } = applyRows(snapshot, rows, this.clock());
@@ -207,10 +213,13 @@ export class CloudSync {
 
     // 1. Send the queue. What comes back is the winning version of each record sent.
     await this.capture();
+    if (gen !== this._gen) return { changed, pending: 0 };
     const queued = await this.local.transact(snapshot => ({ result: Object.entries(snapshot.state.outbox) }));
     for (let i = 0; i < queued.length; i += BATCH) {
+      if (gen !== this._gen) return { changed, pending: 0 };
       const batch = queued.slice(i, i + BATCH);
       const rows = await this.remote.push(batch.map(([, change]) => change));
+      if (gen !== this._gen) return { changed, pending: 0 };
       changed += await this.local.transact(snapshot => {
         for (const [key, change] of batch) {
           // Edited again while sending: stays queued
@@ -222,8 +231,10 @@ export class CloudSync {
     }
 
     // 2. Everything saved after the last number seen
+    if (gen !== this._gen) return { changed, pending: 0 };
     const cursor = await this.local.transact(snapshot => ({ result: snapshot.state.cursor }));
     const rows = await this._pullAll(cursor);
+    if (gen !== this._gen) return { changed, pending: 0 };
     if (rows.length) {
       changed += await apply(rows);
       await this.local.transact(snapshot => {
@@ -233,6 +244,7 @@ export class CloudSync {
     }
 
     // 3. Repair what only shows once both sides are together
+    if (gen !== this._gen) return { changed, pending: 0 };
     changed += await this.local.transact(snapshot => {
       const { puts, deletes } = settle(snapshot, this.clock());
       return { puts, deletes, state: snapshot.state, result: puts.length + deletes.length };

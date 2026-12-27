@@ -436,3 +436,11 @@ export function formatDuration(hours) {
   return `${roundedHours}h`;
 }
 
+/** A stored instant as the local "YYYY-MM-DDTHH:mm" that date inputs expect. */
+export function toLocalInput(date) {
+  if (!date) return '';
+  const d = new Date(date);
+  if (isNaN(d.getTime())) return '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}

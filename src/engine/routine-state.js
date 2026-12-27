@@ -21,6 +21,30 @@ export function routineBase(task, now) {
   };
 }
 
+/** True when two recurrence objects describe the same repeat rule (ignoring derived counters and base). */
+export function sameRecurrenceRule(a, b) {
+  if (!a || !b) return a === b;
+  const strip = rule => {
+    const out = {};
+    for (const key of Object.keys(rule).sort()) {
+      if (key === 'base' || DERIVED_FIELDS.includes(key) || rule[key] === undefined) continue;
+      out[key] = rule[key];
+    }
+    return out;
+  };
+  return JSON.stringify(strip(a)) === JSON.stringify(strip(b));
+}
+
+/**
+ * Whether an edited routine may keep counting from where it was: the same repeat
+ * rule, and a next date the user did not move (date inputs drop the seconds).
+ */
+export function keepsBase(previous, next) {
+  const minute = value => Math.floor(new Date(value).getTime() / 60000);
+  return Boolean(previous?.base) && sameRecurrenceRule(previous, next)
+    && (!next.next_occurrence || minute(next.next_occurrence) === minute(previous.next_occurrence));
+}
+
 /** Id of the row for one make-up session, the same on every device with the same backlog. */
 export function catchupId(taskId, now, backlog) {
   return `${taskId}:catchup:${new Date(now).toISOString().slice(0, 10)}:${backlog}`;

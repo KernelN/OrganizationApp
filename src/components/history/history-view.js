@@ -1,3 +1,4 @@
+import { toLocalInput } from '../../utils/date-utils.js';
 import { LitElement, html, css } from 'lit';
 import { sharedStyles } from '../../styles/shared-styles.js';
 import { appState, AppStateController } from '../../state/app-state.js';
@@ -109,7 +110,7 @@ export class CronoHistoryView extends LitElement {
                 ${list.map(t => html`
                   <div class="task-item">
                     <span>✅ ${t.title}</span>
-                    <span class="task-date">${t.completed_at ? t.completed_at.replace('T', ' ').substring(0, 16) : ''}</span>
+                    <span class="task-date">${toLocalInput(t.completed_at).replace('T', ' ')}</span>
                   </div>
                 `)}
               </div>

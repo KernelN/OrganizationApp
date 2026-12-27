@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { CloudSync, emptySyncState, fingerprint, keyOf } from '../src/data/cloud-sync.js';
-import { deriveRoutine } from '../src/engine/routine-state.js';
+import { deriveRoutine, keepsBase, sameRecurrenceRule } from '../src/engine/routine-state.js';
 
 let passed = 0;
 let failed = 0;
@@ -234,6 +234,38 @@ console.log('--- Testing cloud sync ---');
   assert(await asUser(ALICE, 'delete from public.records', []).then(() => false, () => true), 'Rows cannot be hard-deleted, so markers stay');
   const rows = (await a.sync.compare()).find(c => c.name === 'tasks');
   assert(rows.local === 1 && rows.cloud === 1, 'Counts can be compared after an upload');
+}
+
+{
+  const baseRule = { type: 'weekly', interval: 1, days_of_week: [0, 2, 4], accumulates: true, accumulation_cap: 5, iterations_completed: 2, next_occurrence: '2026-01-06T09:00:00.000Z', base: { at: '2026-01-01T00:00:00.000Z', iterations_completed: 0, accumulated_count: 0, next_occurrence: '2026-01-02T09:00:00.000Z' } };
+  const sameRuleWithoutBase = { type: 'weekly', interval: 1, days_of_week: [0, 2, 4], accumulates: true, accumulation_cap: 5, iterations_completed: 5, next_occurrence: '2026-01-10T09:00:00.000Z' };
+  const changedRule = { ...sameRuleWithoutBase, interval: 2 };
+  assert(sameRecurrenceRule(baseRule, sameRuleWithoutBase), 'sameRecurrenceRule ignores base and derived counters');
+  assert(!sameRecurrenceRule(baseRule, changedRule), 'sameRecurrenceRule detects repeat rule changes');
+  assert(keepsBase(baseRule, { ...baseRule, base: undefined }), 'A title-only save keeps the counting start');
+  assert(!keepsBase(baseRule, { ...baseRule, base: undefined, next_occurrence: '2026-02-01T09:00:00.000Z' }),
+    'Moving the next date starts counting again, so sync does not move it back');
+}
+
+{
+  // Unlinking while a sync is in flight must not leave sync_state re-populated
+  const [a] = await pair(d => d.put('tasks', task('inflight')));
+  let releasePull;
+  const origPull = a.remote.pull.bind(a.remote);
+  a.remote.pull = async (after, limit) => {
+    await new Promise(resolve => { releasePull = resolve; });
+    return origPull(after, limit);
+  };
+  a.at('2026-01-05T11:00:00Z').edit('tasks', 'inflight', { title: 'edited' });
+  const syncing = a.sync.sync();
+  while (!releasePull) await new Promise(resolve => setTimeout(resolve, 5));
+  const unlinking = a.sync.unlink();
+  a.remote.pull = origPull;
+  releasePull();
+  await Promise.all([syncing, unlinking]);
+  assert(await a.sync.pending() === 0, 'Unlinking during an in-flight sync leaves outbox empty');
+  const linked = await a.sync.preview(ALICE);
+  assert(!linked.linked, 'Unlinking during an in-flight sync keeps device unlinked');
 }
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);

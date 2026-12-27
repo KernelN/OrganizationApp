@@ -40,9 +40,14 @@ class Cloud {
     this.linked = await app.dal.transactSync(({ state }) => ({ result: Boolean(state.userId) }));
     const config = readCloudConfig();
     if (!config) return;
+    // Connect and run the first sync behind the scenes so startup never waits on the network
+    this._startRemote(config);
+  }
+
+  async _startRemote(config) {
     try {
       this.remote = await createSupabaseRemote(config);
-      this.engine = new CloudSync({ local: { transact: fn => app.dal.transactSync(fn) }, remote: this.remote });
+      this.engine = new CloudSync({ local: { transact: fn => this.app.dal.transactSync(fn) }, remote: this.remote });
       this.remote.onAuthChange(() => this.refresh());
       window.addEventListener('online', () => this.refresh());
       window.addEventListener('offline', () => this._set('offline'));
@@ -122,7 +127,17 @@ class Cloud {
     }
   }
 
+  /** Called after restoring a backup clears local sync state. */
+  disconnected() {
+    clearTimeout(this._timer);
+    this.linked = false;
+    if (!this.remote) return this._set('off');
+    this._set(this.user ? 'choose' : 'signed-out');
+  }
+
   async signOut() {
+    clearTimeout(this._timer);
+    this.remote?.watch(null);
     await this.remote.signOut();
     await this.engine.unlink();
     this.linked = false;

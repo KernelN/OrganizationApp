@@ -3,7 +3,7 @@ import { sharedStyles } from '../../styles/shared-styles.js';
 import { validateTaskTagConstraints, getTagDescendants, getTagDepth } from '../../utils/validators.js';
 import { parseMarkdown } from '../../utils/markdown.js';
 import { appState } from '../../state/app-state.js';
-import { addHours, formatHHMM } from '../../utils/date-utils.js';
+import { addHours, formatHHMM, toLocalInput } from '../../utils/date-utils.js';
 import '../shared/color-picker.js';
 import '../shared/time-picker-24h.js';
 import '../shared/datetime-picker.js';
@@ -321,7 +321,7 @@ export class CronoTaskForm extends LitElement {
         this.manualTimeOfDayStart = task.manual_schedule.start;
       } else if (task.manual_schedule.start) {
         const sDate = new Date(task.manual_schedule.start);
-        this.manualStart = task.manual_schedule.start.substring(0, 16);
+        this.manualStart = toLocalInput(task.manual_schedule.start);
         this.manualTimeOfDayStart = `${String(sDate.getHours()).padStart(2, '0')}:${String(sDate.getMinutes()).padStart(2, '0')}`;
       }
     }
@@ -340,7 +340,7 @@ export class CronoTaskForm extends LitElement {
       this.recAccumulates = r.accumulates ?? true;
       this.recAccumulationCap = r.accumulation_cap || 5;
       this.recCumulativeDays = Array.isArray(r.cumulative_days) ? [...r.cumulative_days] : [0, 1, 2, 3, 4];
-      this.recNextOccurrence = r.next_occurrence ? r.next_occurrence.substring(0, 16) : '';
+      this.recNextOccurrence = toLocalInput(r.next_occurrence);
     }
 
     this.formData = {
@@ -349,7 +349,7 @@ export class CronoTaskForm extends LitElement {
       color: task.color || '#6366F1',
       priority: task.priority || 0,
       tag_ids: Array.isArray(task.tag_ids) ? [...task.tag_ids] : [],
-      deadline: task.deadline ? task.deadline.substring(0, 16) : '',
+      deadline: toLocalInput(task.deadline),
       splittable: task.splittable ?? true,
       ignore_breaks: task.ignore_breaks ?? false,
       manual_schedule: task.manual_schedule ? { ...task.manual_schedule } : null,
