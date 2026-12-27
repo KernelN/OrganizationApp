@@ -105,6 +105,10 @@ export class CronoCalendarView extends LitElement {
 
   _goToday() {
     this.selectedDate = formatDateISO(new Date());
+    const dayView = this.shadowRoot?.querySelector('crono-calendar-day-view');
+    if (dayView && typeof dayView.scrollToNow === 'function') {
+      dayView.scrollToNow(true);
+    }
   }
 
   _onEventClick(e) {

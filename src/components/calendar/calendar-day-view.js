@@ -167,6 +167,37 @@ export class CronoCalendarDayView extends LitElement {
     if (this._timer) clearInterval(this._timer);
   }
 
+  firstUpdated() {
+    this.scrollToNow(false);
+  }
+
+  updated(changedProperties) {
+    if (changedProperties.has('selectedDate')) {
+      const todayStr = formatDateISO(this.nowDate);
+      if (this.selectedDate === todayStr) {
+        this.scrollToNow(true);
+      }
+    }
+  }
+
+  /**
+   * Scrolls the day view vertically to the current time indicator (with ~2h lead context).
+   * @param {boolean} [smooth=true]
+   */
+  scrollToNow(smooth = true) {
+    const todayStr = formatDateISO(this.nowDate);
+    if (this.selectedDate !== todayStr) return;
+
+    requestAnimationFrame(() => {
+      const nowMins = this.nowDate.getHours() * 60 + this.nowDate.getMinutes();
+      const targetTop = Math.max(0, nowMins - 120);
+      this.scrollTo({
+        top: targetTop,
+        behavior: smooth ? 'smooth' : 'auto'
+      });
+    });
+  }
+
   _onTagClick(tag) {
     this.dispatchEvent(new CustomEvent('crono-tag-click', {
       detail: { tag },
