@@ -7,6 +7,7 @@ import { checkMissedOccurrences, formatDateISO } from '../utils/date-utils.js';
 import { activeEvent, diffPlans } from '../engine/live-day.js';
 import { adoptPlannedBlock } from './live-actions.js';
 import { playChime } from '../utils/chime.js';
+import { cloud } from './cloud.js';
 
 const TICK_MS = 30000;
 /** Today's plan, kept so a reopened app still knows what should have started. */
@@ -53,6 +54,8 @@ class AppState {
       this.timeLogs = await this.dal.getTimeLogs();
       await this._loadLiveRecords();
       this._restorePlan();
+      // Returns as soon as it knows whether this device uses cloud sync; connecting carries on behind
+      await cloud.init({ dal: this.dal, reload: () => this.reload() });
 
       // 1b. Check missed occurrences for recurring tasks
       await this._catchUpRoutines();
@@ -63,7 +66,7 @@ class AppState {
       }
 
       // 2b. Cross-device automatic startup sync
-      if (this.sync.isConfigured()) {
+      if (this.sync.isConfigured() && !cloud.linked) {
         try {
           const remoteMeta = await this.sync.getRemoteMetadata();
           const localLastSync = this.settings.vercel_sync?.last_synced_at;
@@ -107,6 +110,23 @@ class AppState {
       console.error('AppState initialization failed:', err);
       eventBus.emit('toast:show', { message: `App init failed: ${err.message}`, type: 'error' });
     }
+  }
+
+  /** Reads everything again after sync changed the database. */
+  async reload() {
+    this.settings = await this.dal.getSettings();
+    this.sync.updateConfig(this.settings.vercel_sync);
+    applyAccentColor(this.settings.accent_color);
+    this.tasks = await this.dal.getTasks();
+    this.tags = await this.dal.getTags();
+    this.dependencies = await this.dal.getDependencies();
+    this.timeLogs = await this.dal.getTimeLogs();
+    await this._loadLiveRecords();
+    await this._catchUpRoutines();
+    this._activeEventId = activeEvent(this.events, Date.now())?.id || null;
+    await this.triggerRecompute();
+    this.notify();
+    eventBus.emit('app:reloaded');
   }
 
   initWorker() {
@@ -357,9 +377,11 @@ class AppState {
   }
 
   debounceSync() {
+    cloud.changed();
     if (this.syncDebounceTimer) clearTimeout(this.syncDebounceTimer);
     this.syncDebounceTimer = setTimeout(async () => {
-      if (this.sync.isConfigured()) {
+      // Once cloud sync is in use, the old copy is left as it was
+      if (this.sync.isConfigured() && !cloud.linked) {
         try {
           const res = await this.sync.push(this.dal);
           if (res?.synced_at) {

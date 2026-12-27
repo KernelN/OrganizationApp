@@ -1,5 +1,7 @@
 import { LitElement, html, css } from 'lit';
 import './day-settings.js';
+import './cloud-settings.js';
+import { cloud } from '../../state/cloud.js';
 import { sharedStyles } from '../../styles/shared-styles.js';
 import { appState, AppStateController } from '../../state/app-state.js';
 import { VercelSync } from '../../data/vercel-sync.js';
@@ -120,6 +122,20 @@ export class CronoSettingsView extends LitElement {
     }
   }
 
+  connectedCallback() {
+    super.connectedCallback();
+    // Settings changed on another device must not be overwritten by the copy held here
+    this._unsubscribeReload = eventBus.on('app:reloaded', () => {
+      this.settings = { ...appState.settings };
+      this.requestUpdate();
+    });
+  }
+
+  disconnectedCallback() {
+    this._unsubscribeReload?.();
+    super.disconnectedCallback();
+  }
+
   async _save() {
     await appState.updateSettings(this.settings);
   }
@@ -203,6 +219,7 @@ export class CronoSettingsView extends LitElement {
   }
 
   async _syncNow() {
+    if (cloud.linked) return;
     try {
       const res = await appState.sync.push(appState.dal);
       if (res?.synced_at) {
@@ -218,6 +235,7 @@ export class CronoSettingsView extends LitElement {
   }
 
   async _pullNow() {
+    if (cloud.linked) return;
     try {
       const res = await appState.sync.pull(appState.dal);
       if (res?.synced_at) {
@@ -437,9 +455,15 @@ export class CronoSettingsView extends LitElement {
         </div>
       </div>
 
+      <div class="section-card">
+        <h3 class="section-title">☁️ Cloud Sync</h3>
+        <crono-cloud-settings></crono-cloud-settings>
+      </div>
+
       <!-- Vercel Serverless Sync Settings -->
       <div class="section-card">
-        <h3 class="section-title">⚡ Vercel Serverless Sync</h3>
+        <h3 class="section-title">⚡ Vercel Serverless Sync (old)</h3>
+        ${cloud.linked ? html`<p style="margin: 0; font-size: 13px; color: var(--text-secondary);">Off while Cloud Sync is connected, so the old copy stays as it was.</p>` : ''}
         <div class="row">
           <div class="form-group" style="flex-direction: row; align-items: center; gap: 8px;">
             <input

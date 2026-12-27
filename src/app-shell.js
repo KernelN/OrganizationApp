@@ -2,6 +2,8 @@ import { LitElement, html, css } from 'lit';
 import { sharedStyles } from './styles/shared-styles.js';
 import { appState, AppStateController } from './state/app-state.js';
 import { scheduleState } from './state/schedule-state.js';
+import { cloud, STATUS_TEXT } from './state/cloud.js';
+import { eventBus } from './state/event-bus.js';
 import './components/shared/toast-notification.js';
 import './components/now/now-view.js';
 import './components/calendar/calendar-view.js';
@@ -191,11 +193,13 @@ export class AppShell extends LitElement {
   connectedCallback() {
     super.connectedCallback();
     window.addEventListener('hashchange', this._onHashChange);
+    this._unsubscribeCloud = eventBus.on('cloud:status', () => this.requestUpdate());
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
     window.removeEventListener('hashchange', this._onHashChange);
+    this._unsubscribeCloud?.();
   }
 
   async firstUpdated() {
@@ -288,7 +292,7 @@ export class AppShell extends LitElement {
             <div class="dot ${statusState === 'computing' ? 'dot-blue' : 'dot-green'}"></div>
             ${this.collapsed ? '' : statusState === 'computing' ? 'Scheduler computing...' : 'Scheduler idle'}
           </div>
-          ${this.collapsed ? '' : html`<div>Single-device local DB</div>`}
+          ${this.collapsed ? '' : html`<div>${STATUS_TEXT[cloud.status]}</div>`}
         </div>
       </aside>
 
