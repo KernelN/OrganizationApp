@@ -62,7 +62,7 @@ UI Component → AppState.dispatch() → DAL.method() → IndexedDB
 
 3. **Sync is last-write-wins on the WHOLE database.** `AppState.debounceSync()` pushes everything 30 s after an edit; pulls happen only at startup and replace all local stores. Two devices in use can silently discard each other's edits. Do not describe it as real-time or merge-safe.
 
-4. **In-day scheduling starts at 00:00, not at `now`.** Unfinished tasks can be placed in hours that have already passed today (see Engine Hard Rule 7). This is current behaviour, not a goal: the v2 plan replaces it.
+4. **In-day scheduling starts at `now`.** Today's unfinished work is scheduled only in slots at or after `now` (rounded up to the next slot boundary). Never place unfinished tasks in hours that have already passed today.
 
 ---
 
@@ -279,7 +279,7 @@ The user picks ONE accent hex color. `src/utils/color-utils.js` decomposes it to
 4. **Time is an input.** `now` is passed as a parameter. NEVER call `new Date()` inside engine code.
 5. **ULIDs are generated outside.** Pass a ULID generator function as a dependency if block IDs need generation inside the engine.
 6. **Local Date Parsing.** NEVER pass `'YYYY-MM-DD'` date strings directly to `new Date('YYYY-MM-DD')` because ECMAScript parses them as UTC midnight (`00:00:00.000Z`), causing day-lag shifts in negative timezones. Always use `parseISOToLocalDate(date)`.
-7. **Current Day Slot Generation.** Phase 0 `generateTimeSlots` MUST start at `parseISOToLocalDate(nowObj)` (`00:00:00` of current local day), NOT exact timestamp `now`, ensuring full-day time slots exist for today so morning tasks schedule on today's calendar.
+7. **Current Day Slot Generation.** Phase 0 `generateTimeSlots` MUST start at `nowObj` (current timestamp, rounded up to the next slot boundary), NOT `00:00:00`, so unfinished tasks are never placed in hours that have already passed today.
 8. **Break Window Work Chunking.** Auto-expanding tag windows must call `getAvailableWorkChunks(workWindows, breakWindows)` to split global work windows into sub-chunks around custom breaks, filling sub-chunks sequentially and jumping over break windows.
 9. **Untagged Task Isolation.** Untagged tasks (tasks without a time-windowed tag) are strictly restricted to non-tag hours (`(!s.matchingTagIds || s.matchingTagIds.size === 0)`), even if a tag window is empty of tasks.
 
@@ -338,7 +338,7 @@ After any DAL write operation, `AppState` checks if it should trigger a schedule
 | Import `idb` in a component | Violates DAL abstraction | Import from `dal.js` only |
 | Use `new Date()` in engine code | Breaks purity; non-deterministic | Accept `now` as parameter |
 | Parse `'YYYY-MM-DD'` with `new Date('YYYY-MM-DD')` | Parses as UTC midnight, shifting day by -1 in negative timezones | Use `parseISOToLocalDate(date)` |
-| Pass raw `now` timestamp to `generateTimeSlots` | Omits morning slots for today; pushes morning tasks to tomorrow | Use `parseISOToLocalDate(nowObj)` as start |
+| Pass `00:00:00` to `generateTimeSlots` | Places unfinished tasks in hours already past today | Pass `nowObj` as start so today's slots start at `now` |
 | Generate auto tag windows without break chunking | Overlaps break windows or truncates tag hours | Call `getAvailableWorkChunks(workWindows, breakWindows)` |
 | Allow untagged tasks in empty tag windows | Violates strict tag window isolation | Filter candidate slots with `(!s.matchingTagIds || s.matchingTagIds.size === 0)` |
 | Use native browser `<input type="date">`, `<input type="time">`, or `<input type="datetime-local">` | Inconsistent locale rendering, uncontrolled dialogs, off-screen clipping | Always use `<crono-date-picker>`, `<crono-time-picker-24h>`, or `<crono-datetime-picker>` |

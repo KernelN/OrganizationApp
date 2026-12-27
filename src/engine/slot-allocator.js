@@ -27,8 +27,10 @@ export function findFirstContiguousBlock(availableSlots = [], count = 1) {
   for (let i = 0; i <= availableSlots.length - count; i++) {
     let contiguous = true;
     for (let j = 0; j < count - 1; j++) {
-      const s1End = new Date(availableSlots[i + j].end).getTime();
-      const s2Start = new Date(availableSlots[i + j + 1].start).getTime();
+      const s1 = availableSlots[i + j];
+      const s2 = availableSlots[i + j + 1];
+      const s1End = s1.endMs !== undefined ? s1.endMs : new Date(s1.end).getTime();
+      const s2Start = s2.startMs !== undefined ? s2.startMs : new Date(s2.start).getTime();
       if (s1End !== s2Start) {
         contiguous = false;
         break;

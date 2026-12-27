@@ -176,51 +176,67 @@ export function expandManualWindows(timeWindows = {}, now, horizon, parentWindow
 export function generateAutoWindows(assignedDays = [], requiredDailyHours = 1, workWindows = {}, breakWindows = {}, startDate, endDate, dayCursors = {}, parentWindowsMap = null) {
   const result = {};
   const curr = new Date(startDate);
-  const end = new Date(endDate);
+  const endMs = new Date(endDate).getTime();
+  const isSubtag = Boolean(parentWindowsMap);
+  const requiredDailyMins = Math.round(requiredDailyHours * 60);
 
-  while (curr.getTime() <= end.getTime()) {
-    const dayIdx = getDayOfWeekIndex(curr);
+  // Precompute work chunks per day name once when not a subtag
+  const cachedWorkChunks = {};
+  if (!isSubtag) {
+    const dayNames = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+    for (const dn of dayNames) {
+      cachedWorkChunks[dn] = getAvailableWorkChunks(workWindows[dn] || [], breakWindows[dn] || []);
+    }
+  }
+
+  while (curr.getTime() <= endMs) {
+    const dayIdx = (curr.getDay() + 6) % 7;
     if (assignedDays.includes(dayIdx)) {
-      const dayName = getDayName(curr);
-      const dateStr = formatDateISO(curr);
+      const year = curr.getFullYear();
+      const month = curr.getMonth();
+      const day = curr.getDate();
+      const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 
       let availableChunks = [];
-      const isSubtag = Boolean(parentWindowsMap);
-      if (isSubtag && parentWindowsMap[dateStr]) {
-        availableChunks = parentWindowsMap[dateStr].map(w => ({ ...w }));
-      } else if (!isSubtag) {
-        const rawWorkWindows = workWindows[dayName] || [];
-        const rawBreakWindows = breakWindows[dayName] || [];
-        availableChunks = getAvailableWorkChunks(rawWorkWindows, rawBreakWindows);
+      if (isSubtag) {
+        availableChunks = parentWindowsMap[dateStr] || [];
+      } else {
+        const dayName = getDayName(curr);
+        availableChunks = cachedWorkChunks[dayName] || [];
       }
 
       if (availableChunks.length > 0) {
         const allocatedWindows = [];
-        let remaining = requiredDailyHours;
+        let remainingMins = requiredDailyMins;
 
-        for (const chunk of availableChunks) {
-          let effectiveStart = chunk.start;
-          if (dayCursors[dateStr] && dayCursors[dateStr] > effectiveStart && dayCursors[dateStr] < chunk.end) {
-            effectiveStart = dayCursors[dateStr];
+        for (let i = 0; i < availableChunks.length; i++) {
+          const chunk = availableChunks[i];
+          let effectiveStartMins = parseHHMMToMins(chunk.start);
+          const chunkEndMins = parseHHMMToMins(chunk.end);
+
+          if (dayCursors[dateStr]) {
+            const cursorMins = parseHHMMToMins(dayCursors[dateStr]);
+            if (cursorMins > effectiveStartMins && cursorMins < chunkEndMins) {
+              effectiveStartMins = cursorMins;
+            } else if (cursorMins >= chunkEndMins) {
+              continue;
+            }
           }
 
-          if (effectiveStart >= chunk.end) continue;
+          const availableMins = chunkEndMins - effectiveStartMins;
+          if (availableMins <= 0) continue;
 
-          const availableHoursInChunk = diffHours(`2000-01-01T${effectiveStart}:00Z`, `2000-01-01T${chunk.end}:00Z`);
-          if (availableHoursInChunk <= 0) continue;
+          const takeMins = Math.min(remainingMins, availableMins);
+          const endMins = effectiveStartMins + takeMins;
+          const startHHMM = formatMinsToHHMM(effectiveStartMins);
+          const endHHMM = formatMinsToHHMM(endMins);
 
-          const take = Math.min(remaining, availableHoursInChunk);
-
-          const wStartObj = new Date(`2000-01-01T${effectiveStart}:00Z`);
-          const wEndObj = addHours(wStartObj, take);
-          const endHHMM = `${String(wEndObj.getUTCHours()).padStart(2, '0')}:${String(wEndObj.getUTCMinutes()).padStart(2, '0')}`;
-
-          allocatedWindows.push({ start: effectiveStart, end: endHHMM });
-          remaining -= take;
+          allocatedWindows.push({ start: startHHMM, end: endHHMM });
+          remainingMins -= takeMins;
 
           dayCursors[dateStr] = endHHMM;
 
-          if (remaining <= 0) break;
+          if (remainingMins <= 0) break;
         }
 
         if (allocatedWindows.length > 0) {

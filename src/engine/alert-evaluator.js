@@ -32,12 +32,17 @@ export function computeAlertLevel(task, now, allSlots = []) {
   }
 
   // Count available slot hours between now and deadline
-  const availableSlotsBeforeDeadline = allSlots.filter(s => {
-    const sStart = new Date(s.start).getTime();
-    return sStart >= nowMs && sStart < deadlineMs && (!s.is_break || task.ignore_breaks);
-  });
-
-  const availableHours = availableSlotsBeforeDeadline.reduce((acc, s) => acc + s.duration_hours, 0);
+  let availableHours = 0;
+  for (let i = 0; i < allSlots.length; i++) {
+    const s = allSlots[i];
+    const sStart = s.startMs !== undefined ? s.startMs : new Date(s.start).getTime();
+    if (sStart >= deadlineMs) break;
+    if (sStart < nowMs) continue;
+    const sEnd = s.endMs !== undefined ? s.endMs : new Date(s.end).getTime();
+    if (sEnd <= deadlineMs && !s.occupied && (!s.is_break || task.ignore_breaks)) {
+      availableHours += s.duration_hours;
+    }
+  }
 
   if (availableHours < task.duration_hours) {
     return 'red';

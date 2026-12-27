@@ -53,7 +53,7 @@ export function processRecurrence(tasks = [], now, horizon, ulidGen = () => Math
         const lockEnd = parseHHMM(occurrence, endHHMM).toISOString();
 
         lockedRecurringBlocks.push({
-          id: ulidGen(),
+          id: `${task.id}:locked:${lockStart}:0`,
           task_id: task.id,
           tag_id: task.tag_ids && task.tag_ids[0] ? task.tag_ids[0] : null,
           start: lockStart,
@@ -68,7 +68,7 @@ export function processRecurrence(tasks = [], now, horizon, ulidGen = () => Math
         // Auto-scheduled recurring instance
         const instance = {
           ...task,
-          id: ulidGen(),
+          id: `${task.id}:occ:${occIso}`,
           parent_task_id: task.id,
           deadline: occIso,
           recurrence: null, // Instances themselves don't recur
@@ -92,7 +92,7 @@ export function processRecurrence(tasks = [], now, horizon, ulidGen = () => Math
       for (let i = 1; i <= catchupLimit; i++) {
         instances.push({
           ...task,
-          id: ulidGen(),
+          id: `${task.id}:catchup:${i}`,
           parent_task_id: task.id,
           title: `${task.title} (Catch-up ${i}/${accCount})`,
           is_catchup_instance: true,

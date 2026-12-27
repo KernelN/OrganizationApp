@@ -129,6 +129,27 @@ export function addDays(date, days) {
   return d;
 }
 
+class TimeSlot {
+  constructor(startMs, endMs, dateStr, startMins, endMins, dayOfWeek, durationHours, isBreak) {
+    this.startMs = startMs;
+    this.endMs = endMs;
+    this.dateStr = dateStr;
+    this.startMins = startMins;
+    this.endMins = endMins;
+    this.dayOfWeek = dayOfWeek;
+    this.duration_hours = durationHours;
+    this.is_break = isBreak;
+    this.occupied = false;
+    this.tagReserved = false;
+  }
+  get start() {
+    return new Date(this.startMs).toISOString();
+  }
+  get end() {
+    return new Date(this.endMs).toISOString();
+  }
+}
+
 /**
  * Generates all discrete time slots between now and horizon according to work and break windows.
  * @param {Date|string} now 
@@ -142,52 +163,89 @@ export function generateTimeSlots(now, horizon, workWindows = {}, breakWindows =
   const slots = [];
   const startLocal = new Date(now);
   const endLocal = new Date(horizon);
+  const endMs = endLocal.getTime();
 
-  // Round startLocal to current slot boundary
-  const slotMs = slotSizeHours * 60 * 60 * 1000;
-  let curr = new Date(Math.ceil(startLocal.getTime() / slotMs) * slotMs);
+  // Round startLocal up to the next slot boundary
+  const slotMs = Math.round(slotSizeHours * 60 * 60 * 1000);
+  const slotMins = Math.round(slotSizeHours * 60);
+  const minStartMs = Math.ceil(startLocal.getTime() / slotMs) * slotMs;
 
-  while (curr.getTime() < endLocal.getTime()) {
-    const nextSlot = new Date(curr.getTime() + slotMs);
-    const dayIdx = getDayOfWeekIndex(curr);
+  if (minStartMs >= endMs || slotMins <= 0) {
+    return slots;
+  }
+
+  // Pre-parse work and break windows per day name once
+  const parsedWork = {};
+  const parsedBreaks = {};
+  for (const dayName of DAY_NAMES) {
+    const rawWork = workWindows[dayName] || [];
+    parsedWork[dayName] = rawWork
+      .map(w => ({ startMins: parseHHMMToMins(w.start), endMins: parseHHMMToMins(w.end) }))
+      .filter(w => w.startMins < w.endMins)
+      .sort((a, b) => a.startMins - b.startMins);
+
+    const rawBreaks = breakWindows[dayName] || [];
+    parsedBreaks[dayName] = rawBreaks
+      .map(b => ({ startMins: parseHHMMToMins(b.start), endMins: parseHHMMToMins(b.end) }))
+      .filter(b => b.startMins < b.endMins);
+  }
+
+  // Iterate day-by-day from the local day of minStartMs through endLocal
+  const dayCursor = parseISOToLocalDate(new Date(minStartMs));
+
+  while (dayCursor.getTime() < endMs) {
+    const year = dayCursor.getFullYear();
+    const month = dayCursor.getMonth();
+    const day = dayCursor.getDate();
+    const dayIdx = (dayCursor.getDay() + 6) % 7;
     const dayName = DAY_NAMES[dayIdx];
+    const dayWorkWindows = parsedWork[dayName];
 
-    const dayWorkWindows = workWindows[dayName] || [];
-    const dayBreakWindows = breakWindows[dayName] || [];
+    if (dayWorkWindows.length > 0) {
+      const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      const dayBreakWindows = parsedBreaks[dayName];
+      const dayStartDate = new Date(year, month, day, 0, 0, 0, 0);
+      const dayEndDate = new Date(year, month, day, 23, 59, 0, 0);
+      const dayMidnightMs = dayStartDate.getTime();
+      const isDstDay = dayStartDate.getTimezoneOffset() !== dayEndDate.getTimezoneOffset();
+      let lastSlotStartMins = -1;
 
-    const currMins = curr.getHours() * 60 + curr.getMinutes();
-    let nextMins = nextSlot.getHours() * 60 + nextSlot.getMinutes();
-    if (nextMins === 0 && nextSlot.getDate() !== curr.getDate()) {
-      nextMins = 1440;
+      for (const w of dayWorkWindows) {
+        let sMins = Math.max(w.startMins, lastSlotStartMins + slotMins);
+        // Align to slotMins grid relative to midnight
+        const rem = sMins % slotMins;
+        if (rem !== 0) sMins += (slotMins - rem);
+
+        while (sMins + slotMins <= w.endMins) {
+          const eMins = sMins + slotMins;
+          const sStartMs = isDstDay
+            ? new Date(year, month, day, 0, sMins, 0, 0).getTime()
+            : dayMidnightMs + sMins * 60000;
+
+          if (sStartMs >= endMs) break;
+
+          if (sStartMs >= minStartMs) {
+            const sEndMs = sStartMs + slotMs;
+
+            let isBreak = false;
+            for (let bIdx = 0; bIdx < dayBreakWindows.length; bIdx++) {
+              const b = dayBreakWindows[bIdx];
+              if (sMins < b.endMins && eMins > b.startMins) {
+                isBreak = true;
+                break;
+              }
+            }
+
+            slots.push(new TimeSlot(sStartMs, sEndMs, dateStr, sMins, eMins, dayIdx, slotSizeHours, isBreak));
+            lastSlotStartMins = sMins;
+          }
+
+          sMins += slotMins;
+        }
+      }
     }
 
-    // Check if slot falls inside any work window
-    const inWorkWindow = dayWorkWindows.some(w => {
-      const wStartMins = parseHHMMToMins(w.start);
-      const wEndMins = parseHHMMToMins(w.end);
-      return currMins >= wStartMins && nextMins <= wEndMins;
-    });
-
-    if (inWorkWindow) {
-      // Check if slot overlaps any break window
-      const isBreak = dayBreakWindows.some(b => {
-        const bStartMins = parseHHMMToMins(b.start);
-        const bEndMins = parseHHMMToMins(b.end);
-        return currMins < bEndMins && nextMins > bStartMins;
-      });
-
-      slots.push({
-        start: curr.toISOString(),
-        end: nextSlot.toISOString(),
-        dayOfWeek: dayIdx,
-        duration_hours: slotSizeHours,
-        is_break: isBreak,
-        occupied: false,
-        tagReserved: false
-      });
-    }
-
-    curr = nextSlot;
+    dayCursor.setDate(dayCursor.getDate() + 1);
   }
 
   return slots;

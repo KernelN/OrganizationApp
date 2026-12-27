@@ -1,9 +1,61 @@
-import { generateTimeSlots, formatDateISO, formatHHMM, parseHHMMToMins, diffHours, addDays, parseISOToLocalDate } from '../utils/date-utils.js';
-import { buildDependencyGraph, topologicalSort, hasHardDependency } from './dependency-resolver.js';
+import { generateTimeSlots, formatDateISO, parseHHMMToMins } from '../utils/date-utils.js';
+import { buildDependencyGraph } from './dependency-resolver.js';
 import { computeAlertLevel, computeSlack } from './alert-evaluator.js';
 import { expandManualWindows, generateAutoWindows, subtractTimeWindows } from './tag-window-expander.js';
 import { takeFirstN, findFirstContiguousBlock, markSlotsOccupied } from './slot-allocator.js';
 import { processRecurrence } from './recurrence-engine.js';
+
+/**
+ * Merges a sorted array of allocated slots into contiguous time ranges.
+ * @param {Array} allocatedSlots
+ * @returns {Array<{ start: string, end: string, startMs: number, endMs: number }>}
+ */
+function mergeAllocatedSlots(allocatedSlots) {
+  if (!allocatedSlots || allocatedSlots.length === 0) return [];
+
+  const merged = [];
+  let current = {
+    start: allocatedSlots[0].start,
+    end: allocatedSlots[0].end,
+    startMs: allocatedSlots[0].startMs,
+    endMs: allocatedSlots[0].endMs
+  };
+
+  for (let i = 1; i < allocatedSlots.length; i++) {
+    const slot = allocatedSlots[i];
+    if (slot.startMs === current.endMs) {
+      current.end = slot.end;
+      current.endMs = slot.endMs;
+    } else {
+      merged.push(current);
+      current = {
+        start: slot.start,
+        end: slot.end,
+        startMs: slot.startMs,
+        endMs: slot.endMs
+      };
+    }
+  }
+  merged.push(current);
+  return merged;
+}
+
+/**
+ * Builds a stable deterministic block ID from task, occurrence, and part index.
+ * @param {Object} task
+ * @param {number} partIndex
+ * @returns {string}
+ */
+function buildStableBlockId(task, partIndex) {
+  const baseTaskId = task.parent_task_id || task.id;
+  if (task.is_catchup_instance) {
+    return `${baseTaskId}:catchup:${task.accumulated_index || 1}:${partIndex}`;
+  }
+  if (task.is_recurring_instance && task.scheduled_occurrence) {
+    return `${baseTaskId}:occ:${task.scheduled_occurrence}:${partIndex}`;
+  }
+  return `${baseTaskId}:once:${partIndex}`;
+}
 
 /**
  * Core pure function scheduling engine implementing the 9 Phases of Cronograma.
@@ -13,11 +65,12 @@ import { processRecurrence } from './recurrence-engine.js';
  * @param {Array} dependencies - Task dependency relationships
  * @param {Object} settings - User settings (work windows, break windows, horizon, granularity)
  * @param {Date|string} now - Reference timestamp
- * @param {Function} ulidGen - ULID generator function dependency
+ * @param {Function} ulidGen - ULID generator function dependency (kept for signature compatibility)
  * @returns {Object} Computed Schedule object { computed_at, horizon_end, blocks, alerts, tag_windows_computed }
  */
 export function computeSchedule(tasks = [], tags = [], dependencies = [], settings = {}, now = new Date().toISOString(), ulidGen = () => Math.random().toString(36).substr(2, 9)) {
   const nowObj = new Date(now);
+  const nowMs = nowObj.getTime();
 
   // ── PHASE 0: Setup ─────────────────────────────────────
   let farthestDeadline = null;
@@ -31,16 +84,61 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
   }
 
   const fallbackDays = settings.scheduling_horizon_days || 7;
-  const fallbackHorizonMs = nowObj.getTime() + (fallbackDays * 24 * 60 * 60 * 1000);
+  const fallbackHorizonMs = nowMs + (fallbackDays * 24 * 60 * 60 * 1000);
   const horizonMs = Math.max(farthestDeadline || 0, fallbackHorizonMs);
   const horizon = new Date(horizonMs).toISOString();
 
   const slotSizeHours = (settings.slot_granularity_minutes || 15) / 60;
-  const todayStartObj = parseISOToLocalDate(nowObj);
-  const allSlots = generateTimeSlots(todayStartObj, horizon, settings.work_windows || {}, settings.break_windows || {}, slotSizeHours);
+  // Schedule today's work from `now` only (never place unfinished work in past hours)
+  const allSlots = generateTimeSlots(nowObj, horizon, settings.work_windows || {}, settings.break_windows || {}, slotSizeHours);
+
+  // Index slots by local YYYY-MM-DD date string for O(1) day lookup
+  const slotsByDate = new Map();
+  for (let i = 0; i < allSlots.length; i++) {
+    const slot = allSlots[i];
+    let dayList = slotsByDate.get(slot.dateStr);
+    if (!dayList) {
+      dayList = [];
+      slotsByDate.set(slot.dateStr, dayList);
+    }
+    dayList.push(slot);
+  }
 
   const alerts = [];
   const scheduledBlocks = [];
+  // Track latest end timestamp per task_id (used to enforce hard dependency start bounds)
+  const taskEndTimeMap = new Map();
+
+  const recordTaskEnd = (taskId, endMs) => {
+    const prev = taskEndTimeMap.get(taskId);
+    if (prev === undefined || endMs > prev) {
+      taskEndTimeMap.set(taskId, endMs);
+    }
+  };
+
+  // Helper to mark every slot touched by [startMs, endMs) as occupied
+  const markOverlappingSlotsOccupied = (startMs, endMs) => {
+    const startDateStr = formatDateISO(new Date(startMs));
+    const endDateStr = formatDateISO(new Date(endMs));
+    if (startDateStr === endDateStr) {
+      const daySlots = slotsByDate.get(startDateStr);
+      if (!daySlots) return;
+      for (let i = 0; i < daySlots.length; i++) {
+        const s = daySlots[i];
+        if (s.startMs < endMs && s.endMs > startMs) {
+          s.occupied = true;
+        }
+      }
+    } else {
+      for (let i = 0; i < allSlots.length; i++) {
+        const s = allSlots[i];
+        if (s.startMs >= endMs) break;
+        if (s.startMs < endMs && s.endMs > startMs) {
+          s.occupied = true;
+        }
+      }
+    }
+  };
 
   // ── Process Recurrence for the Horizon ─────────────────
   const { instances: recurringInstances, lockedRecurringBlocks } = processRecurrence(tasks, now, horizon, ulidGen);
@@ -52,16 +150,11 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
     const startMs = new Date(task.manual_schedule.start).getTime();
     const endMs = new Date(task.manual_schedule.end).getTime();
 
-    const overlappingSlots = allSlots.filter(s => {
-      const sStart = new Date(s.start).getTime();
-      const sEnd = new Date(s.end).getTime();
-      return sStart >= startMs && sEnd <= endMs;
-    });
-
-    markSlotsOccupied(overlappingSlots);
+    markOverlappingSlotsOccupied(startMs, endMs);
+    recordTaskEnd(task.id, endMs);
 
     scheduledBlocks.push({
-      id: ulidGen(),
+      id: `${task.id}:locked:0`,
       task_id: task.id,
       tag_id: task.tag_ids && task.tag_ids[0] ? task.tag_ids[0] : null,
       start: task.manual_schedule.start,
@@ -79,13 +172,8 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
     const startMs = new Date(recBlock.start).getTime();
     const endMs = new Date(recBlock.end).getTime();
 
-    const overlappingSlots = allSlots.filter(s => {
-      const sStart = new Date(s.start).getTime();
-      const sEnd = new Date(s.end).getTime();
-      return sStart >= startMs && sEnd <= endMs;
-    });
-
-    markSlotsOccupied(overlappingSlots);
+    markOverlappingSlotsOccupied(startMs, endMs);
+    recordTaskEnd(recBlock.task_id, endMs);
     scheduledBlocks.push(recBlock);
   }
 
@@ -95,23 +183,32 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
   const globalDayCursors = {};
   const subtagDayCursors = {};
 
-  // Pure helper to compute tag hierarchy depth
+  const tagById = new Map();
+  for (const tg of tags) {
+    tagById.set(tg.id, tg);
+  }
+
+  const depthCache = new Map();
   const getDepth = (tagId, visited = new Set()) => {
-    if (!tagId || visited.has(tagId)) return 1;
+    if (!tagId) return 1;
+    if (depthCache.has(tagId)) return depthCache.get(tagId);
+    if (visited.has(tagId)) return 1;
     visited.add(tagId);
-    const tg = tags.find(t => t.id === tagId);
-    if (!tg || !tg.parent_tag_id) return 1;
-    return 1 + getDepth(tg.parent_tag_id, visited);
+    const tg = tagById.get(tagId);
+    const d = !tg || !tg.parent_tag_id ? 1 : 1 + getDepth(tg.parent_tag_id, visited);
+    depthCache.set(tagId, d);
+    return d;
   };
 
-  // Pure helper to get ancestor tag IDs
+  const ancestorCache = new Map();
   const getAncestorIds = (tagId) => {
+    if (ancestorCache.has(tagId)) return ancestorCache.get(tagId);
     const list = [];
-    let curr = tags.find(t => t.id === tagId);
+    let curr = tagById.get(tagId);
     const visited = new Set();
     while (curr && curr.parent_tag_id && !visited.has(curr.id)) {
       visited.add(curr.id);
-      const p = tags.find(t => t.id === curr.parent_tag_id);
+      const p = tagById.get(curr.parent_tag_id);
       if (p) {
         list.push(p.id);
         curr = p;
@@ -119,6 +216,7 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
         break;
       }
     }
+    ancestorCache.set(tagId, list);
     return list;
   };
 
@@ -161,8 +259,8 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
       // Count assigned active days in range
       let activeDaysCount = 0;
       const tempCurr = new Date(startDate);
-      const tempEnd = new Date(endDate);
-      while (tempCurr.getTime() <= tempEnd.getTime()) {
+      const tempEndMs = new Date(endDate).getTime();
+      while (tempCurr.getTime() <= tempEndMs) {
         const dayIdx = (tempCurr.getDay() + 6) % 7;
         if (assignedDays.includes(dayIdx)) activeDaysCount++;
         tempCurr.setDate(tempCurr.getDate() + 1);
@@ -212,38 +310,48 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
     }
   }
 
-  // ── PHASE 3: Tag Reservation ────────────────────────────
+  // ── PHASE 3: Tag Reservation (Day-Indexed O(days × slots/day)) ──
+  const slotsByTagId = new Map();
+  const addSlotToTagIndex = (tagId, slot) => {
+    let list = slotsByTagId.get(tagId);
+    if (!list) {
+      list = [];
+      slotsByTagId.set(tagId, list);
+    }
+    list.push(slot);
+  };
+
   for (const tag of tags) {
-    if (tagWindowMap[tag.id]) {
-      const ancestorIds = getAncestorIds(tag.id);
-      for (const [dateStr, windowList] of Object.entries(tagWindowMap[tag.id])) {
-        for (const w of windowList) {
-          const wStartMins = parseHHMMToMins(w.start);
-          const wEndMins = parseHHMMToMins(w.end);
+    const tagWindows = tagWindowMap[tag.id];
+    if (!tagWindows) continue;
 
-          for (const slot of allSlots) {
-            const slotStartObj = new Date(slot.start);
-            const slotEndObj = new Date(slot.end);
-            const slotDateStr = formatDateISO(slotStartObj);
+    const ancestorIds = getAncestorIds(tag.id);
+    for (const [dateStr, windowList] of Object.entries(tagWindows)) {
+      const daySlots = slotsByDate.get(dateStr);
+      if (!daySlots || daySlots.length === 0) continue;
 
-            if (slotDateStr === dateStr) {
-              const slotStartMins = slotStartObj.getHours() * 60 + slotStartObj.getMinutes();
-              let slotEndMins = slotEndObj.getHours() * 60 + slotEndObj.getMinutes();
-              if (slotEndMins === 0 && slotEndObj.getDate() !== slotStartObj.getDate()) {
-                slotEndMins = 1440;
-              }
+      for (let wi = 0; wi < windowList.length; wi++) {
+        const w = windowList[wi];
+        const wStartMins = parseHHMMToMins(w.start);
+        const wEndMins = parseHHMMToMins(w.end);
 
-              if (slotStartMins >= wStartMins && slotEndMins <= wEndMins) {
-                if (tag.needs_dedicated_timeslot) {
-                  slot.tagReserved = true;
-                  slot.tagReservedId = tag.id;
-                }
-                if (!slot.matchingTagIds) slot.matchingTagIds = new Set();
-                slot.matchingTagIds.add(tag.id);
-                // Also mark ancestor tag IDs so slots are compatible with parent tasks
-                for (const aId of ancestorIds) {
-                  slot.matchingTagIds.add(aId);
-                }
+        for (let si = 0; si < daySlots.length; si++) {
+          const slot = daySlots[si];
+          if (slot.startMins >= wStartMins && slot.endMins <= wEndMins) {
+            if (tag.needs_dedicated_timeslot) {
+              slot.tagReserved = true;
+              slot.tagReservedId = tag.id;
+            }
+            if (!slot.matchingTagIds) slot.matchingTagIds = new Set();
+            if (!slot.matchingTagIds.has(tag.id)) {
+              slot.matchingTagIds.add(tag.id);
+              addSlotToTagIndex(tag.id, slot);
+            }
+            for (let ai = 0; ai < ancestorIds.length; ai++) {
+              const aId = ancestorIds[ai];
+              if (!slot.matchingTagIds.has(aId)) {
+                slot.matchingTagIds.add(aId);
+                addSlotToTagIndex(aId, slot);
               }
             }
           }
@@ -254,56 +362,154 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
 
   // ── PHASE 4: Handle Recurring Tasks ────────────────────
   const schedulablePool = [];
-  
-  // 4a. Add standard active tasks (non-recurring, non-locked)
+
+  // 4a. Add standard active tasks (non-recurring, non-locked) as shallow clones
   for (const task of tasks) {
     if (task.status === 'active' && !task.manual_schedule && !task.recurrence) {
-      schedulablePool.push(task);
+      schedulablePool.push({ ...task });
     }
   }
 
   // 4b. Add recurring & catch-up instances generated for the horizon
   for (const instance of recurringInstances) {
-    schedulablePool.push(instance);
+    schedulablePool.push({ ...instance });
   }
 
   // ── PHASE 5: Scoring ─────────────────────────────────────
+  const alertOrder = { red: 0, orange: 1, none: 2 };
   for (const task of schedulablePool) {
     task._alert_level = computeAlertLevel(task, now, allSlots);
     task._slack = computeSlack(task, now);
-    task._dep_order = 0;
+    task._eff_alert_order = alertOrder[task._alert_level];
+    task._eff_priority = task.priority ?? 0;
+    task._eff_slack = task._slack;
   }
 
-  // ── PHASE 6: Resolve Dependencies (Topological Sort) ──
+  // ── PHASE 6: Resolve Dependencies & Propagate Urgency ──
   const depGraph = buildDependencyGraph(dependencies, schedulablePool);
-  const topoOrder = topologicalSort(depGraph, schedulablePool);
-  for (let i = 0; i < topoOrder.length; i++) {
-    const t = schedulablePool.find(item => item.id === topoOrder[i]);
-    if (t) t._dep_order = i;
+  const poolById = new Map();
+  for (const t of schedulablePool) {
+    poolById.set(t.id, t);
   }
 
-  // ── PHASE 7: Build Priority Queue ──────────────────────
-  const alertOrder = { red: 0, orange: 1, none: 2 };
-  const priorityQueue = [...schedulablePool].sort((a, b) => {
-    if (alertOrder[a._alert_level] !== alertOrder[b._alert_level]) {
-      return alertOrder[a._alert_level] - alertOrder[b._alert_level];
+  // Lookup all hard prerequisites (including locked tasks outside schedulablePool)
+  const hardPrereqsByTask = new Map();
+  for (const dep of dependencies) {
+    if (dep.type === 'hard') {
+      let set = hardPrereqsByTask.get(dep.task_id);
+      if (!set) {
+        set = new Set();
+        hardPrereqsByTask.set(dep.task_id, set);
+      }
+      set.add(dep.depends_on_id);
     }
-    if (hasHardDependency(a, b, depGraph)) {
-      return a._dep_order - b._dep_order;
+  }
+
+  // Build hard dependency adjacency within schedulablePool: prereq -> dependents
+  const hardDependents = new Map();
+  const hardInDegree = new Map();
+  for (const t of schedulablePool) {
+    hardDependents.set(t.id, []);
+    hardInDegree.set(t.id, 0);
+  }
+  for (const [taskId, deps] of depGraph.entries()) {
+    for (const dep of deps) {
+      if (dep.type === 'hard' && hardDependents.has(dep.depends_on_id)) {
+        hardDependents.get(dep.depends_on_id).push(taskId);
+        hardInDegree.set(taskId, (hardInDegree.get(taskId) || 0) + 1);
+      }
     }
-    if (a.priority !== b.priority) {
-      return (b.priority ?? 0) - (a.priority ?? 0); // Higher priority first
+  }
+
+  // Propagate urgency from dependents to their hard prerequisites so urgent chains run early
+  const propagateUrgency = (task) => {
+    const visited = new Set([task.id]);
+    const queue = [task.id];
+    while (queue.length > 0) {
+      const currId = queue.shift();
+      const deps = depGraph.get(currId) || [];
+      for (const dep of deps) {
+        if (dep.type === 'hard' && !visited.has(dep.depends_on_id)) {
+          visited.add(dep.depends_on_id);
+          const prereq = poolById.get(dep.depends_on_id);
+          if (prereq) {
+            if (task._eff_alert_order < prereq._eff_alert_order) {
+              prereq._eff_alert_order = task._eff_alert_order;
+            }
+            if (task._eff_priority > prereq._eff_priority) {
+              prereq._eff_priority = task._eff_priority;
+            }
+            if (task._eff_slack < prereq._eff_slack) {
+              prereq._eff_slack = task._eff_slack;
+            }
+            queue.push(prereq.id);
+          }
+        }
+      }
     }
-    if (a._slack !== b._slack) {
-      return a._slack - b._slack; // Lower slack (more urgent) first
+  };
+  for (const task of schedulablePool) {
+    propagateUrgency(task);
+  }
+
+  // ── PHASE 7: Priority-Aware Topological Queue ──────────
+  const compareTasks = (a, b) => {
+    if (a._eff_alert_order !== b._eff_alert_order) {
+      return a._eff_alert_order - b._eff_alert_order;
     }
-    return a.duration_hours - b.duration_hours; // Shorter duration first
-  });
+    if (a._eff_priority !== b._eff_priority) {
+      return b._eff_priority - a._eff_priority;
+    }
+    if (a._eff_slack !== b._eff_slack) {
+      return a._eff_slack - b._eff_slack;
+    }
+    return a.duration_hours - b.duration_hours;
+  };
+
+  const ready = [];
+  for (const t of schedulablePool) {
+    if (hardInDegree.get(t.id) === 0) {
+      ready.push(t);
+    }
+  }
+  ready.sort(compareTasks);
+
+  const priorityQueue = [];
+  const queuedIds = new Set();
+  while (ready.length > 0) {
+    const next = ready.shift();
+    priorityQueue.push(next);
+    queuedIds.add(next.id);
+
+    const dependents = hardDependents.get(next.id) || [];
+    let added = false;
+    for (const depTaskId of dependents) {
+      const nextDeg = hardInDegree.get(depTaskId) - 1;
+      hardInDegree.set(depTaskId, nextDeg);
+      if (nextDeg === 0) {
+        const depTask = poolById.get(depTaskId);
+        if (depTask) {
+          ready.push(depTask);
+          added = true;
+        }
+      }
+    }
+    if (added) {
+      ready.sort(compareTasks);
+    }
+  }
+
+  // Fallback for any cycle-blocked tasks (should never happen due to DAL cycle detection)
+  if (priorityQueue.length < schedulablePool.length) {
+    const remaining = schedulablePool.filter(t => !queuedIds.has(t.id)).sort(compareTasks);
+    priorityQueue.push(...remaining);
+  }
 
   // ── PHASE 8: Allocate Slots (Greedy Fill) ──────────────
   for (const task of priorityQueue) {
-    let candidateSlots = [];
-    const taskTags = Array.isArray(task.tag_ids) ? task.tag_ids.map(id => tags.find(tg => tg.id === id)).filter(Boolean) : [];
+    const taskTags = Array.isArray(task.tag_ids)
+      ? task.tag_ids.map(id => tagById.get(id)).filter(Boolean)
+      : [];
     const windowedTaskTags = taskTags.filter(tg => tg.time_window_mode && tg.time_window_mode !== 'none');
 
     // Pick the innermost (deepest) windowed tag in the chain
@@ -312,47 +518,65 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
       targetTag = windowedTaskTags.sort((a, b) => getDepth(b.id) - getDepth(a.id))[0];
     }
 
-    if (targetTag && tagWindowMap[targetTag.id]) {
-      const targetAncestorIds = getAncestorIds(targetTag.id);
-      candidateSlots = allSlots.filter(s => {
-        if (s.occupied) return false;
-        if (s.tagReserved && s.tagReservedId !== targetTag.id && !targetAncestorIds.includes(s.tagReservedId)) return false;
-        if (!s.matchingTagIds || !s.matchingTagIds.has(targetTag.id)) return false;
-        if (!task.ignore_breaks && s.is_break) return false;
-        if (Array.isArray(task.allowed_cumulative_days) && !task.allowed_cumulative_days.includes(s.dayOfWeek)) return false;
-        if (task.scheduled_occurrence && formatDateISO(s.start) !== formatDateISO(task.scheduled_occurrence)) return false;
-        return true;
-      });
-    } else {
-      candidateSlots = allSlots.filter(s => {
-        if (s.occupied) return false;
-        if (s.tagReserved) return false;
-        if (s.matchingTagIds && s.matchingTagIds.size > 0) return false; // Untagged tasks can NEVER be placed inside tag windows!
-        if (!task.ignore_breaks && s.is_break) return false;
-        if (Array.isArray(task.allowed_cumulative_days) && !task.allowed_cumulative_days.includes(s.dayOfWeek)) return false;
-        if (task.scheduled_occurrence && formatDateISO(s.start) !== formatDateISO(task.scheduled_occurrence)) return false;
-        return true;
-      });
+    // Earliest start enforced by hard dependencies
+    let earliestStartMs = nowMs;
+    const hardPrereqs = hardPrereqsByTask.get(task.id) || hardPrereqsByTask.get(task.parent_task_id);
+    if (hardPrereqs) {
+      for (const prereqId of hardPrereqs) {
+        const prereqEndMs = taskEndTimeMap.get(prereqId);
+        if (prereqEndMs !== undefined && prereqEndMs > earliestStartMs) {
+          earliestStartMs = prereqEndMs;
+        }
+      }
     }
 
-    // Fallback: If scheduled_occurrence slot was full, allow any candidate slot up to deadline
-    if (candidateSlots.length === 0 && task.scheduled_occurrence) {
-      candidateSlots = allSlots.filter(s => {
-        if (s.occupied) return false;
-        if (targetTag && tagWindowMap[targetTag.id]) {
-          const targetAncestorIds = getAncestorIds(targetTag.id);
-          if (s.tagReserved && s.tagReservedId !== targetTag.id && !targetAncestorIds.includes(s.tagReservedId)) return false;
-          if (!s.matchingTagIds || !s.matchingTagIds.has(targetTag.id)) return false;
-        } else {
-          if (s.tagReserved) return false;
-          if (s.matchingTagIds && s.matchingTagIds.size > 0) return false;
-        }
-        if (!task.ignore_breaks && s.is_break) return false;
-        return new Date(s.end).getTime() <= new Date(task.deadline).getTime();
-      });
-    }
+    // Enforce deadline upper bound for non-recurring tasks (recurring instances use scheduled_occurrence day)
+    const hasHardDeadline = Boolean(task.deadline) && !task.is_recurring_instance;
+    const deadlineMs = hasHardDeadline ? new Date(task.deadline).getTime() : Infinity;
+    const scheduledOccDateStr = task.scheduled_occurrence ? formatDateISO(task.scheduled_occurrence) : null;
+
+    const targetAncestorIds = targetTag ? getAncestorIds(targetTag.id) : [];
+    const hasTagWindow = Boolean(targetTag && tagWindowMap[targetTag.id]);
 
     const slotsNeeded = Math.ceil(task.duration_hours / slotSizeHours);
+
+    const filterSlots = (slotsToScan, restrictToOccDate, maxEndMs, limit) => {
+      const result = [];
+      for (let i = 0; i < slotsToScan.length; i++) {
+        const s = slotsToScan[i];
+        if (s.startMs < earliestStartMs) continue;
+        if (s.endMs > maxEndMs) break;
+        if (s.occupied) continue;
+        if (hasTagWindow) {
+          if (s.tagReserved && s.tagReservedId !== targetTag.id && !targetAncestorIds.includes(s.tagReservedId)) continue;
+          if (!s.matchingTagIds || !s.matchingTagIds.has(targetTag.id)) continue;
+        } else {
+          if (s.tagReserved) continue;
+          if (s.matchingTagIds && s.matchingTagIds.size > 0) continue;
+        }
+        if (!task.ignore_breaks && s.is_break) continue;
+        if (Array.isArray(task.allowed_cumulative_days) && !task.allowed_cumulative_days.includes(s.dayOfWeek)) continue;
+        if (restrictToOccDate && s.dateStr !== restrictToOccDate) continue;
+        result.push(s);
+        if (limit && result.length >= limit) break;
+      }
+      return result;
+    };
+
+    const basePool = hasTagWindow ? (slotsByTagId.get(targetTag.id) || []) : allSlots;
+    const sourceSlots = scheduledOccDateStr
+      ? (slotsByDate.get(scheduledOccDateStr) || [])
+      : basePool;
+
+    const scanLimit = task.splittable ? slotsNeeded : 0;
+    let candidateSlots = filterSlots(sourceSlots, scheduledOccDateStr, deadlineMs, scanLimit);
+
+    // Fallback: If scheduled_occurrence day was full, allow any candidate slot up to deadline
+    if (candidateSlots.length === 0 && task.scheduled_occurrence) {
+      const occDeadlineMs = task.deadline ? new Date(task.deadline).getTime() : Infinity;
+      candidateSlots = filterSlots(basePool, null, occDeadlineMs, scanLimit);
+    }
+
     let allocated = [];
 
     if (task.splittable) {
@@ -361,16 +585,19 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
       allocated = findFirstContiguousBlock(candidateSlots, slotsNeeded);
       if (!allocated) {
         allocated = takeFirstN(candidateSlots, slotsNeeded);
-        alerts.push({
-          task_id: task.parent_task_id || task.id,
-          level: 'orange',
-          message: `Task "${task.title}" could not fit contiguously; forced split as fallback.`
-        });
+        if (allocated.length > 0) {
+          alerts.push({
+            task_id: task.parent_task_id || task.id,
+            level: 'orange',
+            message: `Task "${task.title}" could not fit contiguously; forced split as fallback.`
+          });
+        }
       }
     }
 
     if (allocated.length < slotsNeeded) {
       const deficit = (slotsNeeded - allocated.length) * slotSizeHours;
+      task._alert_level = 'red';
       alerts.push({
         task_id: task.parent_task_id || task.id,
         level: 'red',
@@ -381,21 +608,31 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
 
     markSlotsOccupied(allocated);
 
-    for (let idx = 0; idx < allocated.length; idx++) {
-      const slot = allocated[idx];
+    if (allocated.length > 0) {
+      const lastEndMs = allocated[allocated.length - 1].endMs;
+      recordTaskEnd(task.id, lastEndMs);
+      if (task.parent_task_id) {
+        recordTaskEnd(task.parent_task_id, lastEndMs);
+      }
+    }
+
+    // Merge contiguous allocated slots into single blocks with stable deterministic IDs
+    const mergedParts = mergeAllocatedSlots(allocated);
+    for (let partIdx = 0; partIdx < mergedParts.length; partIdx++) {
+      const part = mergedParts[partIdx];
       scheduledBlocks.push({
-        id: ulidGen(),
+        id: buildStableBlockId(task, partIdx),
         task_id: task.parent_task_id || task.id,
         tag_id: targetTag ? targetTag.id : (Array.isArray(task.tag_ids) && task.tag_ids[0] ? task.tag_ids[0] : null),
-        start: slot.start,
-        end: slot.end,
+        start: part.start,
+        end: part.end,
         is_locked: false,
         is_recurring: Boolean(task.is_recurring_instance || task.parent_task_id),
         is_catchup: Boolean(task.is_catchup_instance),
         accumulated_index: task.accumulated_index || 0,
         alert_level: task._alert_level,
-        is_split_part: allocated.length > 1,
-        split_index: idx
+        is_split_part: mergedParts.length > 1,
+        split_index: partIdx
       });
     }
   }
