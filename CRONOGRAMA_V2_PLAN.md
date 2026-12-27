@@ -1,6 +1,6 @@
 # Cronograma v2 Plan
 
-Replaces the earlier Gemini draft. Last revised 2026-12-26.
+Replaces the earlier Gemini draft. Last revised 2026-12-27.
 
 **Goal:** an app that is easy to use on a bad day, not only on a good one. When something changes, telling Cronograma should take one or two taps, and the rest of the day should adjust immediately on every device.
 
@@ -107,6 +107,30 @@ Then, optionally:
 
 The button is always on the Now screen and the Now widget. When the day has drifted far from the plan the app may make it slightly more visible, but it never sends a notification about it.
 
+### 2.6 Pausing a tag
+
+For putting part of life on hold ("University until February") without deleting anything.
+
+**What it does.** Every tag has a pause / resume button on the Tags screen. Pausing covers all its subtags and tasks, including ones added later. Their tasks leave the plan, calendar, widgets, alerts and notifications, fixed-time tasks included, and the tags' reserved hours are freed. A running session on one of them ends and keeps the time worked.
+
+**How long.** Until resumed by hand (default), or until an optional `Resume on` date, when it comes back by itself. A subtag that was paused separately stays paused when its parent resumes.
+
+**How it looks.** In the task list, paused tasks are grey and faded with a small `Paused` label, at the bottom. They can still be opened, edited, completed and deleted. Paused tags look the same on the Tags screen and show the resume date, if there is one.
+
+**Tasks with another tag.** Any paused tag pauses the task. A task's **main tag** is the one that decides when it is scheduled: its deepest tag with a time window or, if it has none, its first tag. If pausing would also stop tasks whose main tag is *not* being paused, the app asks first, in **one** window that lists them all:
+
+- `Pause it too` (preselected) or `Remove the tag` for each task, plus a way to choose the same for all. `Remove the tag` removes only the tags being paused.
+- `Cancel` leaves everything as it was. Nothing is saved until the user confirms.
+- There is no "ignore". A task that stays active under a paused tag would need its own stored exception, and pausing would stop being predictable.
+
+Adding a paused tag to a task, or creating a task under one, shows a short note that the task will be paused.
+
+**Tasks waiting for a paused one.** An active task with a hard dependency on a paused task waits too, and so does anything waiting for it. It shows a quiet `Waiting for X (paused)` with an `Unlink` button that removes only that dependency. No red alert, and it stays out of the count of work that doesn't fit.
+
+**Coming back.** Repeats that fell inside the pause never count as missed; the backlog returns as it was. Deadlines keep their real dates, silent while paused. Anything overdue on return is shown once, calmly, with `Move the deadline`.
+
+Pausing, resuming, `Remove the tag` and `Unlink` can all be undone.
+
 ---
 
 ## 3. Scheduling engine
@@ -137,6 +161,8 @@ Target: under 50 ms for the one-year case on the same PC, then measure on a real
 - **What moved:** every run can be compared with the previous one, for the summary and undo.
 - **Tag windows:** windows not marked as dedicated give leftover time to untagged tasks. Dedicated windows stay exclusive.
 - **Optional gap between blocks**, 5 or 10 minutes.
+- **Paused tags (section 2.6):** one shared helper decides which tags and tasks are paused at `now`, and everything uses it: the engine, web, phone and widgets. Paused tasks are not scheduled and their deadlines don't lengthen the horizon. Paused tags get no windows.
+- **Don't simply filter paused tasks out of the engine's input.** Tested on 2026-12-27: a task that depends on a missing one is scheduled as if that one were done. The engine must know the prerequisite is paused and hold the dependent task.
 
 Scheduling from `now` and the new tag window behaviour contradict engine rules 7 and 9 in the `cronograma-dev` skill, and using sessions to calculate remaining time contradicts its "time logs never affect the scheduler" rule. Update the skill in the same change as the code.
 
@@ -151,7 +177,7 @@ Scheduling from `now` and the new tag window behaviour contradict engine rules 7
 | Table | Contents |
 |---|---|
 | `tasks` | All current fields: title, description, colour, priority, tags, deadline, alert window, duration (optional for Inbox), splittable, ignore breaks, recurrence rule, locked time, parent task, status, completed at, created at |
-| `tags` | All current fields: name, colour, parent, duration, dates, dedicated flag, window mode, windows, auto-expand settings, archived state |
+| `tags` | All current fields: name, colour, parent, duration, dates, dedicated flag, window mode, windows, auto-expand settings, archived state, `paused_at` and `paused_until` (section 2.6) |
 | `dependencies` | Task, depends on, hard or soft. **Missing from the earlier draft** |
 | `occurrences` | One row per repeat of a routine: done, skipped or moved. The id is built from task + date, so two devices marking the same one agree |
 | `work_sessions` | Task, start, end, notes, confirmed or provisional. Replaces `time_logs` |
@@ -160,6 +186,15 @@ Scheduling from `now` and the new tag window behaviour contradict engine rules 7
 | `settings` | One row per setting group, including the break allowance |
 
 `accumulated_count`, `iterations_completed` and `next_occurrence` are no longer edited directly. They are calculated from `occurrences`, starting from the values at import.
+
+**Pauses and routines.** Only the tag the user paused stores `paused_at` and the optional `paused_until`. What that covers is worked out, never copied to subtags or tasks. Both are part of the tag's row, so Supabase needs no change.
+
+Repeats that pass during a pause get ordinary `skipped` rows in `occurrences`. Without them a daily routine with catch-up came back from four weeks away with 5 missed sessions, its cap (tested 2026-12-27). Rules:
+
+- Write these rows before counting missed repeats, wherever that happens: web start-up, the phone engine and sync reconciliation.
+- If the app was closed through the whole pause, write them on the next opening, using `paused_at` and `paused_until`.
+- Write any that are due before resuming, before pausing again, and before a paused tag or task is moved, untagged, archived or deleted.
+- They use the existing ids (task + date), so two devices agree.
 
 If two devices each have a session running, the later start wins and the earlier one ends at that moment.
 
@@ -189,7 +224,7 @@ The phone app has **every** feature. What differs is how each screen is built.
 
 | Native Kotlin (used many times a day) | Existing web screens, inside the app (used occasionally) |
 |---|---|
-| Now and morning view | Tag setup, time windows, archive and deletion |
+| Now and morning view | Tag setup, time windows, pausing, archive and deletion |
 | Day timeline | Task export ("Print") |
 | Task list and Inbox | History and statistics |
 | Quick add and a short task editor | Full task editor: recurrence, dependencies, alert windows |
@@ -300,6 +335,19 @@ Build in this order:
 6. Widgets: Now, then Day, then To-do.
 
 **Done when:** a meal started on desktop rings on the phone with its screen off, a widget tap appears on desktop within seconds, and tags can be edited and tasks exported on the phone with no connection.
+
+### Phase 4b: Pausing tags
+Section 2.6, on web and phone, before Phase 5, because "Help me make room" must know what is paused. Commit the Phase 4 work first. Build in this order:
+
+1. The shared helper and the engine rules, tests first.
+2. `skipped` rows for paused repeats, on web, on the phone and in sync.
+3. Tags screen: pause, resume, `Resume on`, and the window for tasks with another main tag.
+4. Paused look in both task lists (web and native), and `Waiting for X (paused)` with `Unlink`.
+5. Undo for all of it, including tag and dependency changes, which undo doesn't cover yet.
+
+**Tests must cover:** a pause inherited through several levels; a separately paused subtag; a fixed-time task; freed dedicated hours; a chain of waiting tasks; `Resume on` passing while the app is closed; a routine's backlog being the same before and after; and one device pausing while another is offline.
+
+**Done when:** a tag with subtags, a daily routine and a fixed appointment is paused on one device and disappears from the plan, calendar and widgets on both, then resumes on its date with nothing lost and no added backlog.
 
 ### Phase 5: Making room
 - "Help me make room" on web and phone.
