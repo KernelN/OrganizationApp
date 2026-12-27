@@ -4,7 +4,11 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import androidx.glance.appwidget.updateAll
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -12,14 +16,50 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
 
+/** For work that should finish even if the screen that started it closes. */
+val AppScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+/** What the last button did: said on screen, with a way back. */
+data class Change(val label: String, val moved: List<Pair<String, String?>>, val undo: JSONArray)
+
 /** Runs the shared engine over the phone's database and refreshes what shows it. */
 object Day {
     private const val TAG = "CronoProof"
-    private val COLLECTIONS = listOf("tasks", "tags", "dependencies", "work_sessions", "day_events", "meal_slots", "occurrences")
+    private val COLLECTIONS = listOf("tasks", "tags", "dependencies", "time_logs", "work_sessions", "day_events", "meal_slots", "occurrences")
     private val lock = Mutex()
 
-    /** @param action null to only replan, or "done" */
-    suspend fun run(context: Context, action: String? = null) {
+    val change = MutableStateFlow<Change?>(null)
+    val busy = MutableStateFlow(false)
+
+    /** A button on a screen. A second tap while the first is still being worked out is ignored. */
+    fun press(context: Context, action: String, args: JSONObject = JSONObject()) {
+        if (!busy.compareAndSet(expect = false, update = true)) return
+        AppScope.launch {
+            try {
+                run(context.applicationContext, action, args)
+            } catch (error: Exception) {
+                Log.e(TAG, "$action failed", error)
+                change.value = Change("That didn't work: ${error.message}", emptyList(), JSONArray())
+            } finally {
+                busy.value = false
+            }
+        }
+    }
+
+    fun undo(context: Context) {
+        val last = change.value ?: return
+        change.value = null
+        AppScope.launch {
+            withContext(Dispatchers.IO) { Store.get(context).write(last.undo) }
+            run(context.applicationContext, repack = true)
+        }
+    }
+
+    /**
+     * @param action null to only replan
+     * @param repack lay the day out afresh instead of keeping blocks where they were
+     */
+    suspend fun run(context: Context, action: String? = null, args: JSONObject = JSONObject(), repack: Boolean = false) {
         lock.withLock {
             withContext(Dispatchers.IO) {
                 seed(context)
@@ -31,10 +71,12 @@ object Day {
                         val seen = store.version
                         val records = JSONObject()
                         for (name in COLLECTIONS) records.put(name, JSONArray(store.records().all(name).map { it.json() }))
+                        val previous = if (repack) null else store.records().get("widget", "plan")?.json()?.optJSONArray("blocks")
                         val input = JSONObject()
                             .put("records", records)
                             .put("settings", store.records().get("settings", "user_settings")!!.json())
-                            .put("action", action ?: JSONObject.NULL)
+                            .put("previous", previous ?: JSONArray())
+                            .put("action", action?.let { JSONObject().put("name", it).put("args", args) } ?: JSONObject.NULL)
                             .put("now", Instant.now().toString())
                         val output = JSONObject(js.evaluate<String>("cronograma.run(${JSONObject.quote(input.toString())})"))
 
@@ -42,12 +84,33 @@ object Day {
                         val ops = output.getJSONArray("ops")
                         for (i in 0 until ops.length()) {
                             val op = ops.getJSONObject(i)
-                            changes.put(JSONObject().put("collection", op.getString("collection")).put("id", op.getString("id")).put("data", op.getJSONObject("after")))
+                            changes.put(record(op.getString("collection"), op.getString("id"), op.opt("after")))
                         }
-                        val summary = JSONObject().put("current", output.opt("current")).put("next", output.opt("next"))
-                        changes.put(JSONObject().put("collection", "widget").put("id", "summary").put("data", summary))
+                        val view = output.getJSONObject("view")
+                        val now = view.getJSONObject("now")
+                        val summary = JSONObject()
+                            .put("current", now.opt("current") ?: JSONObject.NULL)
+                            .put("next", now.getJSONArray("upcoming").opt(0) ?: JSONObject.NULL)
+                        changes.put(record("widget", "summary", summary))
+                        changes.put(record("widget", "view", view))
+                        changes.put(record("widget", "plan", JSONObject().put("blocks", output.getJSONArray("plan"))))
                         if (!store.writeIf(changes, seen)) continue
 
+                        output.optJSONObject("change")?.let { done ->
+                            val moved = done.getJSONArray("moved")
+                            val undo = done.getJSONArray("undo")
+                            change.value = Change(
+                                done.getString("label"),
+                                (0 until moved.length()).map { i ->
+                                    val item = moved.getJSONObject(i)
+                                    item.getString("title") to if (item.isNull("to")) null else item.getString("to")
+                                },
+                                JSONArray((0 until undo.length()).map { i ->
+                                    val item = undo.getJSONObject(i)
+                                    record(item.getString("collection"), item.getString("id"), item.opt("data"))
+                                })
+                            )
+                        }
                         Log.i(TAG, "action=$action changes=${ops.length()} total=${SystemClock.elapsedRealtime() - started}ms utcOffset=${output.getInt("utcOffsetMinutes")}")
                         break
                     }
@@ -59,16 +122,19 @@ object Day {
         if (Sync.linked(context) && Sync.run(context, "capture") > 0) Sync.soon(context)
     }
 
+    private fun record(collection: String, id: String, data: Any?) =
+        JSONObject().put("collection", collection).put("id", id).put("data", data ?: JSONObject.NULL)
+
     /** A new install starts with the web app's default settings and meals. */
     private suspend fun seed(context: Context) {
         val store = Store.get(context)
         if (store.records().get("settings", "user_settings") != null) return
         val defaults = withEngine(context) { JSONObject(it.evaluate<String>("cronograma.defaults()")) }
-        val changes = JSONArray().put(JSONObject().put("collection", "settings").put("id", "user_settings").put("data", defaults.getJSONObject("settings")))
+        val changes = JSONArray().put(record("settings", "user_settings", defaults.getJSONObject("settings")))
         val meals = defaults.getJSONArray("meals")
         for (i in 0 until meals.length()) {
             val meal = meals.getJSONObject(i)
-            changes.put(JSONObject().put("collection", "meal_slots").put("id", meal.getString("id")).put("data", meal))
+            changes.put(record("meal_slots", meal.getString("id"), meal))
         }
         store.write(changes)
     }

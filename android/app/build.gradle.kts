@@ -25,6 +25,8 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.2"
+        // -Puitest installs a second copy beside the real one, so tests never touch real data
+        if (project.hasProperty("uitest")) applicationIdSuffix = ".uitest"
         buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
         buildConfigField("String", "SUPABASE_KEY", "\"$supabaseKey\"")
     }

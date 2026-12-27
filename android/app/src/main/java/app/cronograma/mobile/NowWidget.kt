@@ -26,7 +26,7 @@ class NowWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val records = Store.get(context).records()
         val first = withContext(Dispatchers.IO) { summaryOf(records.get("widget", "summary")) }
-        val updates = records.observe("widget").map { summaryOf(it.firstOrNull()) }
+        val updates = records.observe("widget").map { rows -> summaryOf(rows.firstOrNull { it.id == "summary" }) }
         provideContent {
             val summary by updates.collectAsState(first)
             GlanceTheme {

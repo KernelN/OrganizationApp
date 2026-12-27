@@ -79,6 +79,6 @@ class WebScreenActivity : ComponentActivity() {
     /** Tags changed here can change the plan and the widget. */
     override fun onPause() {
         super.onPause()
-        ProofScope.launch { Day.run(applicationContext) }
+        AppScope.launch { Day.run(applicationContext) }
     }
 }

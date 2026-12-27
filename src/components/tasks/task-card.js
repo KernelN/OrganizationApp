@@ -1,7 +1,7 @@
 import { LitElement, html, css } from 'lit';
 import { sharedStyles } from '../../styles/shared-styles.js';
 import { hexToRgba } from '../../utils/color-utils.js';
-import { formatDuration } from '../../utils/date-utils.js';
+import { formatDuration, formatDateISO } from '../../utils/date-utils.js';
 import { getTagDepth } from '../../utils/validators.js';
 import '../shared/alert-badge.js';
 
@@ -220,7 +220,7 @@ export class CronoTaskCard extends LitElement {
               ` : ''}
               <span>⏱ ${this.task.duration_hours ? formatDuration(this.task.duration_hours) : 'Inbox'}</span>
               ${tagDisplay ? html`<span>🏷 ${tagDisplay}</span>` : ''}
-              ${this.task.deadline ? html`<span>📅 ${this.task.deadline.split('T')[0]}</span>` : ''}
+              ${this.task.deadline ? html`<span>📅 ${formatDateISO(this.task.deadline)}</span>` : ''}
             </div>
           </div>
         </div>

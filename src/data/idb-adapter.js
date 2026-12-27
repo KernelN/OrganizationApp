@@ -62,6 +62,50 @@ export const DEFAULT_SETTINGS = {
   schema_version: 1
 };
 
+/** A new task with every field filled in. */
+export function buildTask(taskData, id, now) {
+  validateTask(taskData);
+  const task = {
+    id,
+    title: taskData.title,
+    description: taskData.description || '',
+    color: taskData.color || '#6366F1',
+    priority: typeof taskData.priority === 'number' ? taskData.priority : 0,
+    tag_ids: Array.isArray(taskData.tag_ids) ? taskData.tag_ids : [],
+    deadline: taskData.deadline || null,
+    alert_window_hours: taskData.alert_window_hours ?? null,
+    duration_hours: taskData.duration_hours,
+    splittable: taskData.splittable ?? true,
+    ignore_breaks: taskData.ignore_breaks ?? false,
+    recurrence: taskData.recurrence || null,
+    manual_schedule: taskData.manual_schedule || null,
+    status: 'active',
+    completed_at: null,
+    created_at: now,
+    updated_at: now,
+    parent_task_id: taskData.parent_task_id || null,
+    accumulated_count: taskData.accumulated_count || 0
+  };
+  if (task.recurrence && !task.recurrence.base) {
+    task.recurrence = { ...task.recurrence, base: routineBase(task, now) };
+  }
+  return task;
+}
+
+/** A task with some fields changed. */
+export function editTask(existing, updates, now) {
+  const updated = { ...existing, ...updates, id: existing.id, updated_at: now };
+  if (updated.recurrence && !updated.recurrence.base) {
+    // Keep the counting baseline when non-recurrence fields (title, tags, etc.) are edited
+    const base = keepsBase(existing.recurrence, updated.recurrence)
+      ? existing.recurrence.base
+      : routineBase(updated, now);
+    updated.recurrence = { ...updated.recurrence, base };
+  }
+  validateTask(updated);
+  return updated;
+}
+
 export class IndexedDBAdapter extends DataAccessLayer {
   constructor() {
     super();
@@ -149,33 +193,7 @@ export class IndexedDBAdapter extends DataAccessLayer {
   }
 
   async createTask(taskData) {
-    validateTask(taskData);
-    const now = new Date().toISOString();
-    const task = {
-      id: generateULID(),
-      title: taskData.title,
-      description: taskData.description || '',
-      color: taskData.color || '#6366F1',
-      priority: typeof taskData.priority === 'number' ? taskData.priority : 0,
-      tag_ids: Array.isArray(taskData.tag_ids) ? taskData.tag_ids : [],
-      deadline: taskData.deadline || null,
-      alert_window_hours: taskData.alert_window_hours ?? null,
-      duration_hours: taskData.duration_hours,
-      splittable: taskData.splittable ?? true,
-      ignore_breaks: taskData.ignore_breaks ?? false,
-      recurrence: taskData.recurrence || null,
-      manual_schedule: taskData.manual_schedule || null,
-      status: 'active',
-      completed_at: null,
-      created_at: now,
-      updated_at: now,
-      parent_task_id: taskData.parent_task_id || null,
-      accumulated_count: taskData.accumulated_count || 0
-    };
-    if (task.recurrence && !task.recurrence.base) {
-      task.recurrence = { ...task.recurrence, base: routineBase(task, now) };
-    }
-
+    const task = buildTask(taskData, generateULID(), new Date().toISOString());
     const db = await this.dbPromise;
     await db.put('tasks', task);
     return task;
@@ -187,23 +205,7 @@ export class IndexedDBAdapter extends DataAccessLayer {
     if (!existing) {
       throw new Error(`Task with id ${id} not found`);
     }
-
-    const now = new Date().toISOString();
-    const updated = {
-      ...existing,
-      ...updates,
-      id,
-      updated_at: now
-    };
-    if (updated.recurrence && !updated.recurrence.base) {
-      // Keep the counting baseline when non-recurrence fields (title, tags, etc.) are edited
-      const base = keepsBase(existing.recurrence, updated.recurrence)
-        ? existing.recurrence.base
-        : routineBase(updated, now);
-      updated.recurrence = { ...updated.recurrence, base };
-    }
-    validateTask(updated);
-
+    const updated = editTask(existing, updates, new Date().toISOString());
     await db.put('tasks', updated);
     return updated;
   }

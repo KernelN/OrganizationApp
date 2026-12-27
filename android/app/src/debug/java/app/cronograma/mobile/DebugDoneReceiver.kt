@@ -9,7 +9,7 @@ import kotlinx.coroutines.launch
 class DebugDoneReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val pending = goAsync()
-        ProofScope.launch {
+        AppScope.launch {
             try {
                 Day.run(context.applicationContext, "done")
             } finally {

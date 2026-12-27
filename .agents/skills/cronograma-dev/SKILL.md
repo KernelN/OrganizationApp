@@ -323,6 +323,8 @@ The user picks ONE accent hex color. `src/utils/color-utils.js` decomposes it to
 - When `appState.embedded`, the web app does not run the day, sync or a service worker.
 - Sync on the phone is `cloud-sync.js` through `src/android/phone-sync.js`. Change sync rules there once; Kotlin only signs in and calls Supabase.
 - `src/android/engine-entry.js` is what Kotlin runs in QuickJS. Code it imports must stay free of browser APIs.
+- The native screens hold no rules: they show the entry's `view` and send action names back. Add behaviour in JavaScript, with a case in `test/phone-engine-test.js`.
+- Try screens on the copy from `installDebug -Puitest`, never on the signed-in app.
 
 ---
 
