@@ -154,6 +154,12 @@ export class CronoTagListView extends LitElement {
         text-transform: uppercase;
         font-weight: 700;
       }
+      /* Phones: the name gets the first line to itself, details go below */
+      @media (max-width: 600px) {
+        .tag-item { gap: var(--space-sm); }
+        .tag-left { flex-wrap: wrap; }
+        .tag-name { flex: 1 1 calc(100% - 32px); }
+      }
       .empty-state {
         text-align: center;
         padding: var(--space-2xl);

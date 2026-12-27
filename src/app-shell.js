@@ -237,6 +237,10 @@ export class AppShell extends LitElement {
 
   render() {
     const statusState = scheduleState.status; // 'idle' | 'computing'
+    // Inside the Android app the native title bar and navigation take this place
+    if (appState.embedded) {
+      return html`<div class="main-wrapper"><main class="content-area">${this._renderRoute()}</main></div><crono-toast-notification></crono-toast-notification>`;
+    }
 
     return html`
       <!-- Sidebar Desktop -->

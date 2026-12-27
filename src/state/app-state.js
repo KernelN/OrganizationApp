@@ -8,6 +8,7 @@ import { activeEvent, diffPlans } from '../engine/live-day.js';
 import { adoptPlannedBlock } from './live-actions.js';
 import { playChime } from '../utils/chime.js';
 import { cloud } from './cloud.js';
+import { AndroidAdapter, insideAndroid } from '../data/android-adapter.js';
 
 const TICK_MS = 30000;
 /** Today's plan, kept so a reopened app still knows what should have started. */
@@ -15,7 +16,9 @@ const PLAN_KEY = 'crono_plan';
 
 class AppState {
   constructor() {
-    this.dal = new IndexedDBAdapter();
+    // Inside the Android app the phone's database is used, and the native side runs the day and sync
+    this.embedded = insideAndroid();
+    this.dal = this.embedded ? new AndroidAdapter() : new IndexedDBAdapter();
     this.sync = new VercelSync();
     this.worker = null;
     this.listeners = new Set();
@@ -55,10 +58,10 @@ class AppState {
       await this._loadLiveRecords();
       this._restorePlan();
       // Returns as soon as it knows whether this device uses cloud sync; connecting carries on behind
-      await cloud.init({ dal: this.dal, reload: () => this.reload() });
+      if (!this.embedded) await cloud.init({ dal: this.dal, reload: () => this.reload() });
 
       // 1b. Check missed occurrences for recurring tasks
-      await this._catchUpRoutines();
+      if (!this.embedded) await this._catchUpRoutines();
 
       // 2. Initialize Vercel sync config
       if (this.settings.vercel_sync) {
@@ -66,7 +69,7 @@ class AppState {
       }
 
       // 2b. Cross-device automatic startup sync
-      if (this.sync.isConfigured() && !cloud.linked) {
+      if (this.sync.isConfigured() && !cloud.linked && !this.embedded) {
         try {
           const remoteMeta = await this.sync.getRemoteMetadata();
           const localLastSync = this.settings.vercel_sync?.last_synced_at;
@@ -102,7 +105,7 @@ class AppState {
 
       // 4. Trigger initial schedule computation
       this.triggerRecompute();
-      this._startClock();
+      if (!this.embedded) this._startClock();
 
       this.isInitialized = true;
       this.notify();
@@ -163,7 +166,7 @@ class AppState {
    */
   async triggerRecompute({ repack = false, adopt = true } = {}) {
     if (!this.worker) return;
-    if (adopt) await this._adopt();
+    if (adopt && !this.embedded) await this._adopt();
     this.worker.postMessage({
       type: 'COMPUTE',
       payload: {
