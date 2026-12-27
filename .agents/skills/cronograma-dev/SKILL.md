@@ -34,6 +34,7 @@ Open these from `.agents/skills/<name>/SKILL.md` when the task matches. This ski
 | UI | Lit 3+ (Web Components) | `src/components/**/*.js` |
 | Routing | Hand-written `hashchange` switch (`@lit-labs/router` is installed but unused) | `src/app-shell.js` |
 | State | Lit `ReactiveController` + custom event bus | `src/state/app-state.js`, `src/state/event-bus.js` |
+| Live day | Pure actions that return undoable record changes; pure helpers for sessions, meals, breaks | `src/state/live-actions.js`, `src/engine/live-day.js` |
 | Storage | IndexedDB via `idb` | `src/data/idb-adapter.js` |
 | Sync | Whole-database JSON push/pull → Vercel function → Redis (`github-sync.js` is a deprecated alias) | `src/data/vercel-sync.js`, `api/sync.js` |
 | Scheduler | Web Worker (pure functions) | `src/engine/cronograma.worker.js`, `src/engine/scheduler.js` |
@@ -261,9 +262,9 @@ The user picks ONE accent hex color. `src/utils/color-utils.js` decomposes it to
 
 ```javascript
 // Main → Worker
-{ type: 'COMPUTE', payload: { tasks, tags, dependencies, settings, now } }
-{ type: 'CONFIG',  payload: { interval_ms } }
+{ type: 'COMPUTE', payload: { request_id, tasks, tags, dependencies, settings, now, live } }
 { type: 'STOP' }
+// The app owns the clock (30 s tick); the worker has no timer of its own.
 
 // Worker → Main
 { type: 'SCHEDULE', payload: Schedule }
@@ -281,7 +282,7 @@ The user picks ONE accent hex color. `src/utils/color-utils.js` decomposes it to
 6. **Local Date Parsing.** NEVER pass `'YYYY-MM-DD'` date strings directly to `new Date('YYYY-MM-DD')` because ECMAScript parses them as UTC midnight (`00:00:00.000Z`), causing day-lag shifts in negative timezones. Always use `parseISOToLocalDate(date)`.
 7. **Current Day Slot Generation.** Phase 0 `generateTimeSlots` MUST start at `nowObj` (current timestamp, rounded up to the next slot boundary), NOT `00:00:00`, so unfinished tasks are never placed in hours that have already passed today.
 8. **Break Window Work Chunking.** Auto-expanding tag windows must call `getAvailableWorkChunks(workWindows, breakWindows)` to split global work windows into sub-chunks around custom breaks, filling sub-chunks sequentially and jumping over break windows.
-9. **Untagged Task Isolation.** Untagged tasks (tasks without a time-windowed tag) are strictly restricted to non-tag hours (`(!s.matchingTagIds || s.matchingTagIds.size === 0)`), even if a tag window is empty of tasks.
+9. **Untagged tasks get leftovers.** Tasks with a time-windowed tag are allocated first. Untagged tasks may use whatever non-dedicated windows leave over, and never touch dedicated (`needs_dedicated_timeslot`) windows.
 
 10. **Tag Hierarchy & Subtag Windows.** Tags support hierarchical nesting up to 4 levels via `parent_tag_id`. Subtags inherit time window constraints from parent tags:
    - If parent is `auto`, subtags are locked to `auto` (or `none`) and active days are restricted to parent active days.
@@ -292,6 +293,16 @@ The user picks ONE accent hex color. `src/utils/color-utils.js` decomposes it to
 11. **Routine repeats stay in their period.** A repeat may be done on its own day or, if that day has no room, earlier, but only after the previous repeat's day. A repeat whose period has no work day is left out without an alert.
 12. **Hard dependencies are per repeat.** A dependency on a routine means its next repeat; between two routines, each repeat waits for the latest prerequisite repeat up to its own day. If the prerequisite does not fully fit, the dependent is not scheduled and gets a red alert, and so on down the chain.
 13. **Tag slot lists stay in time order.** Sort them after Phase 3; allocation assumes the earliest slot comes first.
+
+### The Live Day
+
+- `live` input to `computeSchedule()`: `{ sessions, events, mealSlots, breakPool, handled, previousBlocks }`. With `{}` the engine only plans tasks.
+- **Sessions.** When a planned block starts, the app assumes it is being followed (a `provisional` session). Only `confirmed` time reduces what is left; unanswered time goes back into the plan.
+- **Meals and breaks are separate pools.** An untaken meal floats later until its latest time. Break positions are fixed for the day; unused ones collect at its end.
+- **Stability.** Blocks stay where they were (`previousBlocks`) unless that would cause a shortfall. Actions that free or take time pass `repack: true`.
+- **Every live action** goes through `appState.perform()` with `{ label, ops, repack }`, which makes it undoable and reports what moved. Never write live records straight from a component.
+- **Routine repeats** that are done, skipped or moved get an `occurrences` row (id from task + date) and are not planned or counted as missed.
+- **The Now screen never scolds:** no failure counts, no walls of red (see `CRONOGRAMA_V2_PLAN.md`).
 
 ---
 
@@ -305,7 +316,8 @@ If you need to add a new data entity (e.g., `notes`):
 2. **Add the object store** to the IndexedDB upgrade handler in `src/data/idb-adapter.js` (increment DB version).
 3. **Add CRUD methods** to the `DataAccessLayer` abstract class in `src/data/dal.js`.
 4. **Implement** those methods in `idb-adapter.js`.
-5. **Add to bulk export/import** (`exportAll()` / `importAll()`) so GitHub sync picks it up.
+5. **Add to bulk export/import** (`exportAll()` / `importAll()`) and to the payload in `vercel-sync.js`. In `importAll()`, do not clear a new store when the backup has no data for it.
+6. **Never drop an existing store** in the upgrade handler; guard every change with `oldVersion`.
 6. **Add the JSON file** to the GitHub sync file list in `src/data/github-sync.js`.
 7. **Bump `schema_version`** in settings and add a migration in `src/data/migrations.js`.
 
@@ -344,7 +356,7 @@ After any DAL write operation, `AppState` checks if it should trigger a schedule
 | Parse `'YYYY-MM-DD'` with `new Date('YYYY-MM-DD')` | Parses as UTC midnight, shifting day by -1 in negative timezones | Use `parseISOToLocalDate(date)` |
 | Pass `00:00:00` to `generateTimeSlots` | Places unfinished tasks in hours already past today | Pass `nowObj` as start so today's slots start at `now` |
 | Generate auto tag windows without break chunking | Overlaps break windows or truncates tag hours | Call `getAvailableWorkChunks(workWindows, breakWindows)` |
-| Allow untagged tasks in empty tag windows | Violates strict tag window isolation | Filter candidate slots with `(!s.matchingTagIds || s.matchingTagIds.size === 0)` |
+| Let untagged tasks into dedicated tag windows | Breaks exclusivity | Skip slots with `tagReserved`; other windows are shared leftovers |
 | Use native browser `<input type="date">`, `<input type="time">`, or `<input type="datetime-local">` | Inconsistent locale rendering, uncontrolled dialogs, off-screen clipping | Always use `<crono-date-picker>`, `<crono-time-picker-24h>`, or `<crono-datetime-picker>` |
 | Position popovers with static `left: 0` | Renders off-screen when opened near right viewport/drawer boundaries | Implement viewport boundary collision detection (auto-flip to `right: 0` and `bottom: calc(100% + 4px)`) |
 | Rely on browser default nested list bullets (`◦`, `▪`) | Causes double-bullet rendering and misaligned indentation | Use `list-style: none` and `<span class="md-bullet-col">•</span>` |
@@ -355,12 +367,12 @@ After any DAL write operation, `AppState` checks if it should trigger a schedule
 | Put scheduling logic in a component | Violates engine isolation | All scheduling logic lives in `src/engine/` |
 | Call `dal.createDependency()` without handling `CycleDetectedError` | Silent failure | Catch and show user-facing error via toast |
 | Mutate task objects in the engine | Side effects; breaks re-entrancy | Clone/create new objects; return fresh schedule |
-| Store computed schedule in IndexedDB | Wasteful; it's recomputed every run | Keep in memory via `schedule-state.js` only |
+| Store computed schedule in IndexedDB | Wasteful; it's recomputed every run | Keep in memory via `schedule-state.js`. The one exception: today's plan is cached in `localStorage` so a reopened app knows what should have started |
 | Use `alert()` or `console.log()` for user errors | Bad UX, not accessible | Dispatch `<crono-toast-notification>` events |
 | Use `px` for spacing | Inconsistent spacing | Use `var(--space-*)` tokens |
 | Create a component without `sharedStyles` | Missing design tokens/reset | Always include `sharedStyles` as first in `static styles` |
 | Allow multiple tags with time windows on one task | Conflicting scheduling constraints | Validate at creation: max 1 time-windowed tag per task |
-| Let time logs affect the scheduler | Violates spec: time logs are informational only | Engine NEVER reads `time_logs` store |
+| Let `time_logs` affect the scheduler | They are a manual notes feature | Only `work_sessions` with `status: 'confirmed'` count against remaining time |
 | Forget to add new entities to `exportAll()`/`importAll()` | GitHub sync will miss the data | Always update both methods when adding stores |
 
 ### Edge Cases to Remember
