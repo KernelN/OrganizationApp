@@ -268,6 +268,8 @@ A Chrome extension could add a "Now" panel beside any page, one-click capture of
 
 Each phase ends with something used in real life before the next begins.
 
+**Changed 2026-12-27:** the week of real use now happens after all phases are built. Each phase is still tested before the next starts, and what the week turns up goes into a lighter v3 polish plan.
+
 ### Phase 1: Repair
 - Add the missing 192 and 512 px icons and remove the duplicate manifest.
 - Stop shipping `crono_main_sync` as the default key. **Back up first**, then move existing devices to one generated key.
