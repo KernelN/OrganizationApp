@@ -4,11 +4,13 @@ import { validateTask, validateTag, validateDependency } from './schemas.js';
 import { generateULID } from '../utils/ulid.js';
 import { CycleDetectedError } from '../utils/errors.js';
 import { detectCycleFromDependencies } from '../engine/dependency-resolver.js';
-import { advanceRecurrenceOccurrence } from '../utils/date-utils.js';
+import { advanceRecurrenceOccurrence, occurrenceId } from '../utils/date-utils.js';
+import { catchupId } from '../engine/routine-state.js';
+import { COLLECTIONS, LOCAL_SETTINGS, emptySyncState, keyOf } from './cloud-sync.js';
 import { getTagAncestors, getTagDescendants, getNearestActiveAncestor } from '../utils/validators.js';
 
 const DB_NAME = 'cronograma_db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 /** Live-day record stores. Each record has an `id`. */
 export const LIVE_STORES = ['work_sessions', 'day_events', 'meal_slots', 'occurrences'];
 const ALL_STORES = ['tasks', 'tags', 'dependencies', 'time_logs', 'settings', ...LIVE_STORES];
@@ -104,6 +106,11 @@ export class IndexedDBAdapter extends DataAccessLayer {
         }
         if (!db.objectStoreNames.contains('settings')) {
           db.createObjectStore('settings', { keyPath: 'key' });
+        }
+
+        // What has been synced and what is waiting to be sent
+        if (!db.objectStoreNames.contains('sync_state')) {
+          db.createObjectStore('sync_state');
         }
 
         // Live-day stores
@@ -224,6 +231,15 @@ export class IndexedDBAdapter extends DataAccessLayer {
     }
 
     const now = new Date().toISOString();
+
+    // A row per repeat done, so other devices can count it
+    if (existing.recurrence) {
+      const rule = existing.recurrence;
+      const rowId = existing.accumulated_count > 0
+        ? catchupId(id, now, existing.accumulated_count)
+        : occurrenceId(id, rule, rule.next_occurrence || now);
+      await db.put('occurrences', { id: rowId, task_id: id, status: 'done', updated_at: now });
+    }
 
     // 1. If accumulated count > 0, decrement counter and track iteration
     if (existing.accumulated_count && existing.accumulated_count > 0) {
@@ -693,6 +709,50 @@ export class IndexedDBAdapter extends DataAccessLayer {
     await this._enforceHistoryLimit(settings.completed_history_limit);
   }
 
+  /* ── Cloud sync ── */
+
+  /**
+   * One transaction over every synced record and the sync state.
+   * `fn` must be synchronous and returns { puts, deletes, state, result }.
+   */
+  async transactSync(fn) {
+    const db = await this.dbPromise;
+    const tx = db.transaction([...ALL_STORES, 'sync_state'], 'readwrite');
+    const records = {};
+    for (const collection of COLLECTIONS) {
+      if (collection === 'settings') {
+        const settings = (await tx.objectStore('settings').get(SETTINGS_KEY)) || {};
+        for (const [id, value] of Object.entries(settings)) {
+          if (!LOCAL_SETTINGS.includes(id)) records[keyOf(collection, id)] = { collection, id, data: { value } };
+        }
+      } else {
+        for (const data of await tx.objectStore(collection).getAll()) {
+          records[keyOf(collection, data.id)] = { collection, id: data.id, data };
+        }
+      }
+    }
+    const state = (await tx.objectStore('sync_state').get('state')) || emptySyncState();
+
+    const { puts = [], deletes = [], state: nextState, result } = fn({ records, state });
+
+    let settings = null;
+    for (const { collection, id, data } of puts) {
+      if (collection !== 'settings') {
+        await tx.objectStore(collection).put(data);
+        continue;
+      }
+      settings = settings || (await tx.objectStore('settings').get(SETTINGS_KEY)) || { ...DEFAULT_SETTINGS };
+      settings[id] = data.value;
+    }
+    if (settings) await tx.objectStore('settings').put({ ...settings, key: SETTINGS_KEY });
+    for (const { collection, id } of deletes) {
+      if (collection !== 'settings') await tx.objectStore(collection).delete(id);
+    }
+    if (nextState) await tx.objectStore('sync_state').put(nextState, 'state');
+    await tx.done;
+    return result;
+  }
+
   /* ── Bulk Export / Import ── */
   async exportAll() {
     const db = await this.dbPromise;
@@ -710,7 +770,9 @@ export class IndexedDBAdapter extends DataAccessLayer {
 
   async importAll(data) {
     const db = await this.dbPromise;
-    const tx = db.transaction(ALL_STORES, 'readwrite');
+    const tx = db.transaction([...ALL_STORES, 'sync_state'], 'readwrite');
+    // Restoring a backup disconnects cloud sync, so it can't spread before the user chooses
+    await tx.objectStore('sync_state').clear();
     // A backup made before these stores existed leaves them as they are
     for (const name of LIVE_STORES) {
       if (!Array.isArray(data[name])) continue;

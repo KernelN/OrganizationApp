@@ -9,6 +9,7 @@
 import { advanceRecurrenceOccurrence, occurrenceId, formatDateISO, parseHHMMToMins, getDayName } from '../utils/date-utils.js';
 import { runningSession, activeEvent, lightDay, creditedMs } from '../engine/live-day.js';
 import { generateULID } from '../utils/ulid.js';
+import { catchupId } from '../engine/routine-state.js';
 
 const MINUTE = 60000;
 const ms = value => new Date(value).getTime();
@@ -67,6 +68,7 @@ function completeItem(state, taskId, itemKey, now) {
   const recurrence = { ...rule, iterations_completed: completed, last_occurrence: iso(now) };
   const ops = [];
 
+  if (isCatchup) ops.push(occurrenceOp(catchupId(task.id, now, task.accumulated_count || 0), task.id, 'done', now));
   const when = itemKey.split(':occ:')[1];
   if (when) {
     const id = occurrenceId(task.id, rule, when);
@@ -97,7 +99,8 @@ export function adoptPlannedBlock(state, now) {
   if (seen) return null;
   const task = state.tasks.find(t => t.id === block.task_id);
   if (!task || task.status !== 'active') return null;
-  return { label: 'Started', ops: [sessionOp(newSession(block, block.start, block.end))], repack: false };
+  const session = { ...newSession(block, block.start, block.end), id: `plan:${block.item_key}:${iso(block.start)}` };
+  return { label: 'Started', ops: [sessionOp(session)], repack: false };
 }
 
 /** Switches to the task of a planned block. */
