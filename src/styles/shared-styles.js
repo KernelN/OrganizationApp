@@ -11,6 +11,10 @@ export const sharedStyles = css`
     box-sizing: border-box;
   }
 
+  button, input, select, textarea {
+    font-family: inherit;
+  }
+
   a {
     text-decoration: none;
     color: inherit;

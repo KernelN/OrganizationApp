@@ -1,7 +1,7 @@
 import { LitElement, html, css } from 'lit';
 import { sharedStyles } from '../../styles/shared-styles.js';
 import { appState, AppStateController } from '../../state/app-state.js';
-import { describeNow, suggestMeal } from '../../engine/live-day.js';
+import { describeNow, suggestMeal, breakMinutesTaken } from '../../engine/live-day.js';
 import * as actions from '../../state/live-actions.js';
 import { formatDateISO, formatHHMM, formatDuration, parseHHMMToMins, getDayName, getDayOfWeekIndex } from '../../utils/date-utils.js';
 
@@ -16,48 +16,111 @@ export class CronoNowView extends LitElement {
     sharedStyles,
     css`
       :host {
-        display: block;
-        height: 100%;
-        overflow-y: auto;
-      }
-      .column {
-        max-width: 560px;
-        margin: 0 auto;
         display: flex;
         flex-direction: column;
-        gap: var(--space-lg);
-        padding-bottom: var(--space-xl);
+        height: 100%;
+        gap: var(--space-md);
+        overflow-y: auto;
       }
       h2, h3, p { margin: 0; }
-      h2 { font-size: 26px; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
-      h3 { font-size: 13px; font-weight: 600; color: var(--text-secondary); margin-bottom: var(--space-sm); }
-      .muted { color: var(--text-secondary); font-size: 14px; }
+      h2 { font-size: 22px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+      h3 { font-size: 14px; font-weight: 600; }
+
+      /* Same bar as the calendar toolbar */
+      .toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: var(--space-sm) var(--space-md);
+        background: var(--bg-surface);
+        padding: var(--space-sm) var(--space-md);
+        border-radius: var(--radius-md);
+        border: 1px solid var(--border);
+      }
+      .date { display: flex; align-items: baseline; gap: var(--space-md); font-weight: 600; font-size: 15px; }
+      .clock { font-family: var(--font-mono); font-size: 13px; color: var(--text-secondary); }
+
+      .layout { display: flex; flex-direction: column; gap: var(--space-md); }
+      .main, .side { display: flex; flex-direction: column; gap: var(--space-md); min-width: 0; }
+      .focus { width: 100%; max-width: 560px; margin: 0 auto; }
+
       .panel {
         background: var(--bg-secondary);
         border: 1px solid var(--border);
-        border-radius: var(--radius-lg);
-        padding: var(--space-lg);
+        border-radius: var(--radius-md);
+        padding: var(--space-md);
         display: flex;
         flex-direction: column;
-        gap: var(--space-md);
+        gap: var(--space-sm);
       }
-      .current { border-color: var(--accent); }
-      .time-left { font-size: 18px; color: var(--accent); font-variant-numeric: tabular-nums; }
+      .hero { padding: var(--space-lg); gap: var(--space-md); border-color: var(--accent); box-shadow: var(--glow); }
+      .hero.idle { border-color: var(--border); box-shadow: none; }
+      .head { display: flex; gap: var(--space-md); align-items: stretch; }
+      .strip { width: 4px; flex-shrink: 0; border-radius: var(--radius-sm); background: var(--border-hover); }
+      .head-text { display: flex; flex-direction: column; gap: var(--space-xs); min-width: 0; }
+      .muted { color: var(--text-secondary); font-size: 13px; }
+      .time-left { color: var(--accent); font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; }
+      .progress { height: 4px; border-radius: var(--radius-sm); background: var(--bg-surface); overflow: hidden; }
+      .progress span { display: block; height: 100%; background: var(--accent); }
+
       .actions { display: flex; flex-wrap: wrap; gap: var(--space-sm); }
-      .actions .crono-btn { flex: 1 1 auto; min-height: 44px; }
-      .fresh { align-self: center; color: var(--text-secondary); text-decoration: underline; background: none; border: none; cursor: pointer; font: inherit; font-size: 14px; padding: var(--space-sm); }
-      .fresh:hover { color: var(--text-primary); }
-      ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-xs); }
-      li { display: flex; align-items: center; gap: var(--space-md); padding: var(--space-sm) var(--space-md); background: var(--bg-secondary); border-radius: var(--radius-md); }
-      li .when { font-variant-numeric: tabular-nums; color: var(--text-secondary); font-size: 13px; min-width: 44px; }
-      li .what { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-      .change { border-left: 3px solid var(--accent); padding: var(--space-md); gap: var(--space-sm); }
-      .change p { font-size: 14px; }
+      .actions .crono-btn { flex: 1 1 auto; min-height: 40px; }
+      .hero .actions .crono-btn { flex: 0 1 auto; min-width: 120px; }
+
+      /* The three ways to say the day changed */
+      .day-buttons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-sm); }
+      .day-buttons .crono-btn { flex-direction: column; min-height: 64px; line-height: 1.2; text-align: center; }
+      .day-buttons .icon { font-size: 18px; }
+      .day-buttons [aria-expanded='true'], .chip[aria-pressed='true'] { background: var(--accent-muted); border-color: var(--accent); }
+
+      .section-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-md); }
+      a.link { color: var(--accent); font-size: 13px; }
+      ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-sm); }
+      .item {
+        display: flex;
+        align-items: center;
+        gap: var(--space-md);
+        min-height: 52px;
+        padding: var(--space-sm) var(--space-md);
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+      }
+      .item .strip { align-self: stretch; }
+      .item.reserve { border-style: dashed; }
+      .item .what { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 14px; font-weight: 600; }
+      .when { font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+      .inbox .what { flex-basis: 100%; }
+      .inbox { flex-wrap: wrap; gap: var(--space-sm); }
+
+      .change { border-left: 3px solid var(--accent); }
       .row { display: flex; gap: var(--space-sm); align-items: center; flex-wrap: wrap; }
-      .row .crono-input { flex: 1 1 200px; width: auto; }
-      .chip { min-height: 36px; }
-      .chip[aria-pressed='true'] { background: var(--accent-muted); border-color: var(--accent); }
-      a.link { color: var(--accent); font-size: 14px; align-self: flex-start; }
+      .row .crono-input { flex: 1 1 160px; width: auto; }
+      .pool { display: flex; justify-content: space-between; gap: var(--space-md); font-size: 13px; }
+      .crono-btn:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+      /* Phones keep it short: the next two things, without the day's meal list */
+      @media (max-width: 1023px) {
+        .upcoming li:nth-child(n + 3) { display: none; }
+        .desktop-only { display: none; }
+        .hero { padding: var(--space-md); }
+        .hero .actions .crono-btn { flex: 1 1 auto; }
+      }
+
+      @media (min-width: 1024px) {
+        .mobile-only { display: none; }
+        :host { overflow: hidden; }
+        .layout {
+          flex: 1;
+          min-height: 0;
+          display: grid;
+          grid-template-columns: minmax(0, 1fr) minmax(280px, 380px);
+          grid-template-rows: minmax(0, 1fr);
+        }
+        .main, .side { overflow-y: auto; padding: 2px var(--space-sm) 2px 2px; }
+        .focus { display: flex; max-width: 640px; }
+      }
     `
   ];
 
@@ -98,6 +161,12 @@ export class CronoNowView extends LitElement {
     return Math.max(0, Math.ceil((new Date(end) - Date.now()) / 60000));
   }
 
+  /** Task colour for a block; meals, breaks and interruptions stay neutral. */
+  _strip(block) {
+    const color = block?.kind ? null : this._task(block?.task_id)?.color;
+    return html`<span class="strip" style=${color ? `background:${color}` : ''}></span>`;
+  }
+
   _renderChange() {
     const change = appState.lastChange;
     if (!change) return '';
@@ -111,8 +180,8 @@ export class CronoNowView extends LitElement {
         ${moved.map(m => html`<p class="muted">${this._task(m.task_id)?.title || 'Task'} ${m.to ? `moves to ${day(m.to)}` : 'leaves the plan'}</p>`)}
         ${change.moved.length > moved.length ? html`<p class="muted">and ${change.moved.length - moved.length} more</p>` : ''}
         <div class="row">
-          <button class="crono-btn crono-btn-secondary chip" @click=${() => appState.undoLastChange()}>Undo</button>
-          <button class="crono-btn crono-btn-icon chip" @click=${() => appState.dismissChange()}>Dismiss</button>
+          <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => appState.undoLastChange()}>Undo</button>
+          <button class="crono-btn crono-btn-icon crono-btn-sm" @click=${() => appState.dismissChange()}>Dismiss</button>
         </div>
       </div>
     `;
@@ -122,9 +191,14 @@ export class CronoNowView extends LitElement {
     const task = this._task(session.task_id);
     if (!task) return '';
     return html`
-      <div class="panel current">
-        <p class="muted">Until ${formatHHMM(session.planned_end)} you had</p>
-        <h2>${task.title}</h2>
+      <div class="panel hero">
+        <div class="head">
+          ${this._strip(session)}
+          <div class="head-text">
+            <p class="muted">Until ${formatHHMM(session.planned_end)} you had</p>
+            <h2>${task.title}</h2>
+          </div>
+        </div>
         <div class="actions">
           <button class="crono-btn crono-btn-primary" @click=${() => this._act(actions.finishItem, { session })}>Done</button>
           <button class="crono-btn crono-btn-secondary" @click=${() => this._act(actions.moreTime, session, 15)}>15 more minutes</button>
@@ -139,7 +213,7 @@ export class CronoNowView extends LitElement {
     if (!block) {
       const next = view.upNext[0];
       return html`
-        <div class="panel">
+        <div class="panel hero idle">
           <h2>${next ? `Free until ${formatHHMM(next.start)}` : 'Nothing else planned today'}</h2>
           ${next && !next.kind ? html`
             <div class="actions">
@@ -152,10 +226,18 @@ export class CronoNowView extends LitElement {
     const session = block.session_id ? appState.sessions.find(s => s.id === block.session_id) : null;
     const event = block.event_id ? view.event : null;
     const nextTask = view.upNext.find(b => !b.kind && !b.is_locked);
+    const length = new Date(block.end) - new Date(block.start);
+    const elapsed = Math.min(100, Math.max(0, ((Date.now() - new Date(block.start)) / length) * 100));
     return html`
-      <div class="panel current">
-        <h2>${this._name(block)}</h2>
-        <p class="time-left">${formatDuration(this._minutesLeft(block.end) / 60)} left, until ${formatHHMM(block.end)}</p>
+      <div class="panel hero">
+        <div class="head">
+          ${this._strip(block)}
+          <div class="head-text">
+            <h2>${this._name(block)}</h2>
+            <p class="time-left">${formatDuration(this._minutesLeft(block.end) / 60)} left, until ${formatHHMM(block.end)}</p>
+          </div>
+        </div>
+        <div class="progress" aria-hidden="true"><span style="width:${elapsed}%"></span></div>
         <div class="actions">
           ${event ? html`
             <button class="crono-btn crono-btn-primary" @click=${() => this._act(actions.adjustEvent, event, 0)}>Finish early</button>
@@ -176,37 +258,43 @@ export class CronoNowView extends LitElement {
     `;
   }
 
-  _renderNext(view) {
-    const next = view.upNext.slice(0, 2);
-    if (next.length === 0) return '';
+  _renderUpcoming(view) {
+    const rest = view.blocks.filter(b => b !== view.current);
     return html`
-      <section>
-        <h3>Next</h3>
-        <ul>
-          ${next.map(b => html`
-            <li>
-              <span class="when">${formatHHMM(b.start)}</span>
-              <span class="what">${this._name(b)}</span>
-              ${b.kind || b.is_locked ? '' : html`
-                <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._act(actions.startTask, b)}>Start</button>`}
-            </li>
-          `)}
-        </ul>
-      </section>
+      <div class="section-head">
+        <h3><span class="desktop-only">Rest of today</span><span class="mobile-only">Next</span></h3>
+        <a class="link" href="#/calendar">See the whole day</a>
+      </div>
+      <ul class="upcoming">
+        ${rest.map(b => html`
+          <li class="item ${b.kind ? 'reserve' : ''}">
+            ${this._strip(b)}
+            <span class="when">${formatHHMM(b.start)}</span>
+            <span class="what">${this._name(b)}</span>
+            ${b.kind || b.is_locked ? '' : html`
+              <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._act(actions.startTask, b)}>Start</button>`}
+          </li>
+        `)}
+      </ul>
     `;
   }
 
-  _renderDayButtons(view) {
+  _renderDayButtons() {
     const now = Date.now();
     const typical = appState.settings.break_pool?.typical_minutes || 15;
+    const toggle = name => (this.chooser = this.chooser === name ? '' : name);
     return html`
-      <section>
-        <div class="actions">
-          <button class="crono-btn crono-btn-secondary" aria-expanded=${this.chooser === 'eat'} @click=${() => (this.chooser = this.chooser === 'eat' ? '' : 'eat')}>Eat</button>
-          <button class="crono-btn crono-btn-secondary" @click=${() => this._act(actions.startBreak, typical)}>Break</button>
-          <button class="crono-btn crono-btn-secondary" aria-expanded=${this.chooser === 'busy'} @click=${() => (this.chooser = this.chooser === 'busy' ? '' : 'busy')}>Something came up</button>
-        </div>
-      </section>
+      <div class="day-buttons">
+        <button class="crono-btn crono-btn-secondary" aria-expanded=${this.chooser === 'eat'} @click=${() => toggle('eat')}>
+          <span class="icon" aria-hidden="true">🍽️</span>Eat
+        </button>
+        <button class="crono-btn crono-btn-secondary" @click=${() => this._act(actions.startBreak, typical)}>
+          <span class="icon" aria-hidden="true">☕</span>Break
+        </button>
+        <button class="crono-btn crono-btn-secondary" aria-expanded=${this.chooser === 'busy'} @click=${() => toggle('busy')}>
+          <span class="icon" aria-hidden="true">📌</span>Something came up
+        </button>
+      </div>
       ${this.chooser === 'eat' ? this._renderMeals(now) : ''}
       ${this.chooser === 'busy' ? html`
         <div class="panel">
@@ -219,6 +307,37 @@ export class CronoNowView extends LitElement {
           <input class="crono-input" aria-label="What is it? (optional)" placeholder="What is it? (optional)" .value=${this.busyTitle} @input=${e => (this.busyTitle = e.target.value)} />
         </div>
       ` : ''}
+    `;
+  }
+
+  /** Meals and the break allowance: two separate pools, side by side with the plan. */
+  _renderPools() {
+    const now = new Date();
+    const today = formatDateISO(now);
+    const day = getDayOfWeekIndex(now);
+    const planned = appState.schedule.blocks || [];
+    const meals = appState.mealSlots
+      .filter(m => (m.days || []).includes(day))
+      .sort((a, b) => a.preferred_time.localeCompare(b.preferred_time));
+    const pool = appState.settings.break_pool;
+    const breaksOn = pool && (pool.days || []).includes(day);
+    const status = meal => {
+      const had = appState.events.find(e => e.type === 'meal' && e.meal_slot_id === meal.id && e.date === today);
+      if (had) return `Had at ${formatHHMM(had.start)}`;
+      const block = planned.find(b => b.meal_slot_id === meal.id && formatDateISO(b.start) === today);
+      return block ? `Around ${formatHHMM(block.start)}` : 'Time passed';
+    };
+    return html`
+      <div class="panel desktop-only">
+        <h3>Meals and breaks</h3>
+        ${meals.map(m => html`<div class="pool"><span>${m.icon} ${m.name}</span><span class="when">${status(m)}</span></div>`)}
+        ${breaksOn ? html`
+          <div class="pool">
+            <span>Break time used</span>
+            <span class="when">${Math.round(breakMinutesTaken(appState.events, today))} of ${pool.minutes_per_day} min</span>
+          </div>` : ''}
+        <a class="link" href="#/settings">Change meals and breaks</a>
+      </div>
     `;
   }
 
@@ -273,7 +392,7 @@ export class CronoNowView extends LitElement {
 
     const first = view.blocks.find(b => !b.kind) || view.blocks[0];
     return html`
-      <div class="panel current">
+      <div class="panel hero">
         <p class="muted">Today starts with</p>
         <h2>${this._name(first)}</h2>
         <p class="time-left">at ${formatHHMM(first.start)}</p>
@@ -324,39 +443,49 @@ export class CronoNowView extends LitElement {
   _renderQuickAdd() {
     const inbox = appState.tasks.filter(t => t.status === 'active' && !t.duration_hours);
     return html`
-      <section>
+      <form class="panel" @submit=${this._quickAdd}>
         <h3>Add something</h3>
-        <form class="panel" @submit=${this._quickAdd}>
-          <div class="row">
-            <input class="crono-input" aria-label="New task" placeholder="What needs doing?" .value=${this.quickTitle} @input=${e => (this.quickTitle = e.target.value)} />
-            <button class="crono-btn crono-btn-primary" type="submit">Add</button>
-          </div>
-          <div class="row">
-            <span class="muted">How long?</span>
-            ${[15, 30, 60].map(m => html`
-              <button type="button" class="crono-btn crono-btn-secondary crono-btn-sm chip" aria-pressed=${this.quickMinutes === m}
-                @click=${() => (this.quickMinutes = this.quickMinutes === m ? 0 : m)}>${formatDuration(m / 60)}</button>
-            `)}
-            <span class="muted">${this.quickMinutes ? '' : 'Not sure? It waits in the Inbox.'}</span>
-          </div>
-        </form>
-      </section>
+        <div class="row">
+          <input class="crono-input" aria-label="New task" placeholder="What needs doing?" .value=${this.quickTitle} @input=${e => (this.quickTitle = e.target.value)} />
+          <button class="crono-btn crono-btn-primary" type="submit">Add</button>
+        </div>
+        <div class="row">
+          <span class="muted">How long?</span>
+          ${[15, 30, 60].map(m => html`
+            <button type="button" class="crono-btn crono-btn-secondary crono-btn-sm chip" aria-pressed=${this.quickMinutes === m}
+              @click=${() => (this.quickMinutes = this.quickMinutes === m ? 0 : m)}>${formatDuration(m / 60)}</button>
+          `)}
+        </div>
+        ${this.quickMinutes ? '' : html`<p class="muted">Not sure? It waits in the Inbox.</p>`}
+      </form>
       ${inbox.length ? html`
-        <section>
-          <h3>Inbox (${inbox.length})</h3>
-          <ul>
-            ${inbox.slice(0, 5).map(t => html`
-              <li>
-                <span class="what">${t.title}</span>
-                ${[15, 30, 60].map(m => html`
-                  <button class="crono-btn crono-btn-secondary crono-btn-sm" aria-label="Plan ${t.title} for ${m} minutes"
-                    @click=${() => appState.updateTask(t.id, { duration_hours: m / 60 })}>${formatDuration(m / 60)}</button>
-                `)}
-              </li>
-            `)}
-          </ul>
-        </section>
+        <h3>Inbox (${inbox.length})</h3>
+        <ul>
+          ${inbox.slice(0, 5).map(t => html`
+            <li class="item inbox">
+              <span class="what">${t.title}</span>
+              ${[15, 30, 60].map(m => html`
+                <button class="crono-btn crono-btn-secondary crono-btn-sm" aria-label="Plan ${t.title} for ${m} minutes"
+                  @click=${() => appState.updateTask(t.id, { duration_hours: m / 60 })}>${formatDuration(m / 60)}</button>
+              `)}
+            </li>
+          `)}
+        </ul>
+        ${inbox.length > 5 ? html`<a class="link" href="#/tasks">See all in Tasks</a>` : ''}
       ` : ''}
+    `;
+  }
+
+  _renderToolbar() {
+    const now = new Date();
+    return html`
+      <div class="toolbar">
+        <div class="date">
+          <span>${now.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}</span>
+          <span class="clock">${formatHHMM(now)}</span>
+        </div>
+        <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._act(actions.startFresh)}>Start fresh from now</button>
+      </div>
     `;
   }
 
@@ -367,25 +496,30 @@ export class CronoNowView extends LitElement {
 
     if (focus) {
       return html`
-        <div class="column">
+        <div class="main focus">
           ${this._renderChange()}
           ${question ? this._renderQuestion(question) : this._renderCurrent(view)}
-          <button class="fresh" @click=${() => (this.justOne = false)}>Show the whole day again</button>
+          <button class="crono-btn crono-btn-secondary" @click=${() => (this.justOne = false)}>Show the whole day again</button>
         </div>
       `;
     }
 
     return html`
-      <div class="column">
-        ${this._renderChange()}
-        ${question ? this._renderQuestion(question) : ''}
-        ${view.morning ? this._renderMorning(view) : html`${this._renderCurrent(view)}${this._renderNext(view)}`}
-        ${this._renderShortfalls()}
-        ${this._renderLight(view)}
-        ${this._renderDayButtons(view)}
-        <button class="fresh" @click=${() => this._act(actions.startFresh)}>Start fresh from now</button>
-        ${this._renderQuickAdd()}
-        <a class="link" href="#/calendar">See the whole day</a>
+      ${this._renderToolbar()}
+      <div class="layout">
+        <div class="main">
+          ${this._renderChange()}
+          ${question ? this._renderQuestion(question) : ''}
+          ${view.morning ? this._renderMorning(view) : this._renderCurrent(view)}
+          ${this._renderShortfalls()}
+          ${this._renderLight(view)}
+          ${this._renderDayButtons()}
+          ${this._renderUpcoming(view)}
+        </div>
+        <aside class="side">
+          ${this._renderQuickAdd()}
+          ${this._renderPools()}
+        </aside>
       </div>
     `;
   }
