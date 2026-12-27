@@ -38,6 +38,11 @@ object Cloud {
         return base64(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray()))
     }
 
+    /** Google is only offered when the project has it switched on. */
+    suspend fun googleEnabled(context: Context): Boolean = runCatching {
+        JSONObject(request(context, "GET", "/auth/v1/settings", null, null)).getJSONObject("external").getBoolean("google")
+    }.getOrDefault(false)
+
     fun signInWithGoogle(context: Context) {
         val address = "${url(context)}/auth/v1/authorize?provider=google&redirect_to=${Uri.encode(REDIRECT)}" +
             "&code_challenge=${challenge(context)}&code_challenge_method=s256"

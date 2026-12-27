@@ -39,6 +39,8 @@ The build reads `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` from the
 app.cronograma.mobile://auth
 ```
 
+Email links work with only that. The Google button appears once the Google provider is switched on in Supabase (**Authentication → Sign In / Providers**), which needs an OAuth client from Google Cloud and is needed for the web app too.
+
 - The sync rules are the web's (`src/data/cloud-sync.js`), run by QuickJS over the phone's database (`src/android/phone-sync.js`). Kotlin only signs in and makes the two network calls.
 - It syncs when the app opens, soon after a change made on the phone (waiting for a connection if needed), and every 15 minutes, which is the shortest Android allows. Changes from other devices do not arrive instantly while the app is closed; that needs push messages.
 - Sign-in tokens are in the app's private storage, which backups leave out.

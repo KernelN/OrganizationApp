@@ -2,7 +2,7 @@ package app.cronograma.mobile
 
 import android.content.Intent
 import android.os.Bundle
-import android.widget.Toast
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -24,6 +24,9 @@ import kotlinx.coroutines.launch
 /** A stand-in for the native screens: what is now, sign-in, and the tags. */
 class MainActivity : ComponentActivity() {
     private var account by mutableStateOf<String?>(null)
+    private var google by mutableStateOf(false)
+    /** The last thing sign-in had to say; stays on screen. */
+    private var notice by mutableStateOf("")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,8 +73,9 @@ class MainActivity : ComponentActivity() {
             Text("Cloud sync is not set up in this build.")
             return
         }
+        if (notice.isNotEmpty()) Text(notice)
         if (account == null) {
-            Button(onClick = { Cloud.signInWithGoogle(this@MainActivity) }) { Text("Sign in with Google") }
+            if (google) Button(onClick = { Cloud.signInWithGoogle(this@MainActivity) }) { Text("Sign in with Google") }
             OutlinedTextField(value = address, onValueChange = { address = it }, label = { Text("Email") }, singleLine = true)
             OutlinedButton(onClick = {
                 attempt("Check your email, and open the link on this phone.") { Cloud.signInWithEmail(this@MainActivity, address.trim()) }
@@ -94,8 +98,12 @@ class MainActivity : ComponentActivity() {
 
     private fun attempt(success: String?, task: suspend () -> Unit) {
         lifecycleScope.launch {
-            val message = runCatching { task() }.fold({ success }, { it.message })
-            message?.let { Toast.makeText(this@MainActivity, it, Toast.LENGTH_LONG).show() }
+            notice = ""
+            val message = runCatching { task() }.fold({ success }, {
+                Log.w("CronoProof", "sign-in failed: ${it.message}")
+                "That didn't work: ${it.message}"
+            })
+            notice = message.orEmpty()
         }
     }
 
@@ -119,6 +127,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         account = if (Cloud.userId(this) != null) Cloud.email(this) else null
         lifecycleScope.launch {
+            if (account == null) google = Cloud.googleEnabled(applicationContext)
             Day.run(applicationContext)
             Sync.now(applicationContext)
         }
