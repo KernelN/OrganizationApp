@@ -304,6 +304,16 @@ The user picks ONE accent hex color. `src/utils/color-utils.js` decomposes it to
 - **Routine repeats** that are done, skipped or moved get an `occurrences` row (id from task + date) and are not planned or counted as missed.
 - **The Now screen never scolds:** no failure counts, no walls of red (see `CRONOGRAMA_V2_PLAN.md`).
 
+### Cloud Sync (Supabase)
+
+- `src/data/cloud-sync.js` compares the local database with what was last synced and queues the differences in the `sync_state` store. **Feature code writes through the DAL as usual**; call `appState.debounceSync()` after a save so the edit time is noted at once.
+- Server: one `records` table (`supabase/migrations/001_sync.sql`). A new kind of record must be added to its `collection` check **and** to `COLLECTIONS`. Change the schema with a new migration file, never by editing an applied one.
+- The newer edit of a record wins. Deletions are rows marked `deleted`.
+- Combinations two devices can create (two running sessions, dependency or tag loops) are repaired in `sync-reconcile.js`, deterministically.
+- A routine's counters follow from `recurrence.base` plus `occurrences` rows (`engine/routine-state.js`). Every finished repeat or make-up session needs an `occurrences` row.
+- The old Vercel/Redis sync is off once cloud sync is connected.
+- Test with `node test/cloud-sync-test.js`, which runs the migration in PGlite.
+
 ---
 
 ## 6. DAL Interaction Patterns
