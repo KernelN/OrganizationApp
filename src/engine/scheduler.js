@@ -3,6 +3,7 @@ import { computeAlertLevel, computeSlack } from './alert-evaluator.js';
 import { expandManualWindows, generateAutoWindows, subtractTimeWindows } from './tag-window-expander.js';
 import { takeFirstN, findFirstContiguousBlock, markSlotsOccupied } from './slot-allocator.js';
 import { processRecurrence } from './recurrence-engine.js';
+import { planReserves, creditedMs, runningSession, lightDay } from './live-day.js';
 
 /**
  * Merges a sorted array of allocated slots into contiguous time ranges.
@@ -93,9 +94,21 @@ function hasWorkDayInPeriod(instance, workWindows) {
  * @param {Object} settings - User settings (work windows, break windows, horizon, granularity)
  * @param {Date|string} now - Reference timestamp
  * @param {Function} ulidGen - ULID generator function dependency (kept for signature compatibility)
+ * @param {Object} live - Live day input: { sessions, events, mealSlots, breakPool, handled, previousBlocks }
  * @returns {Object} Computed Schedule object { computed_at, horizon_end, blocks, alerts, tag_windows_computed }
  */
-export function computeSchedule(tasks = [], tags = [], dependencies = [], settings = {}, now = new Date().toISOString(), ulidGen = () => Math.random().toString(36).substr(2, 9)) {
+export function computeSchedule(tasks = [], tags = [], dependencies = [], settings = {}, now = new Date().toISOString(), ulidGen = () => Math.random().toString(36).substr(2, 9), live = {}) {
+  const plan = buildSchedule(tasks, tags, dependencies, settings, now, ulidGen, live);
+  if (!live.previousBlocks?.length) return plan;
+
+  // Keeping blocks in place must never cost a deadline: compare with a fresh repack
+  const shortfall = s => s.alerts.reduce((sum, a) => sum + (a.deficit_hours || 0), 0);
+  if (shortfall(plan) === 0) return plan;
+  const repacked = buildSchedule(tasks, tags, dependencies, settings, now, ulidGen, { ...live, previousBlocks: [] });
+  return shortfall(repacked) < shortfall(plan) ? repacked : plan;
+}
+
+function buildSchedule(tasks, tags, dependencies, settings, now, ulidGen, live) {
   const nowObj = new Date(now);
   const nowMs = nowObj.getTime();
 
@@ -168,7 +181,7 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
   };
 
   // ── Process Recurrence for the Horizon ─────────────────
-  const { instances: recurringInstances, lockedRecurringBlocks } = processRecurrence(tasks, now, horizon, ulidGen);
+  const { instances: recurringInstances, lockedRecurringBlocks } = processRecurrence(tasks, now, horizon, ulidGen, new Set(live.handled || []));
 
   // ── PHASE 1: Reserve Locked Blocks ─────────────────────
   // 1a. One-off locked tasks
@@ -188,6 +201,7 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
       end: task.manual_schedule.end,
       is_locked: true,
       is_recurring: false,
+      item_key: task.id,
       alert_level: 'none',
       is_split_part: false,
       split_index: 0
@@ -203,6 +217,23 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
     // Recorded per repeat: dependents wait for one repeat, not the last in the horizon
     recordTaskEnd(recBlock.id, endMs);
     scheduledBlocks.push(recBlock);
+  }
+
+  // 1c. The running session, meals and breaks
+  const todayStr = formatDateISO(nowObj);
+  const sessions = live.sessions || [];
+  const running = runningSession(sessions, nowMs);
+  const reserves = planReserves({
+    nowMs,
+    horizonMs,
+    live,
+    workWindows: settings.work_windows || {},
+    busy: scheduledBlocks.map(b => ({ startMs: new Date(b.start).getTime(), endMs: new Date(b.end).getTime() }))
+  });
+  for (const { listed, ...block } of reserves) {
+    markOverlappingSlotsOccupied(new Date(block.start).getTime(), new Date(block.end).getTime());
+    if (listed) scheduledBlocks.push(block);
+    if (block.is_current && block.item_key) recordTaskEnd(block.item_key, new Date(block.end).getTime());
   }
 
   // ── PHASE 2: Compute Tag Time Windows (Hierarchical) ──
@@ -398,7 +429,8 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
 
   // 4a. Add standard active tasks (non-recurring, non-locked) as shallow clones
   for (const task of tasks) {
-    if (task.status === 'active' && !task.manual_schedule && !task.recurrence) {
+    // Tasks without a duration wait in the Inbox
+    if (task.status === 'active' && !task.manual_schedule && !task.recurrence && task.duration_hours > 0) {
       schedulablePool.push({ ...task });
     }
   }
@@ -406,7 +438,21 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
   // 4b. Add recurring & catch-up instances generated for the horizon
   for (const instance of recurringInstances) {
     if (instance.is_recurring_instance && !hasWorkDayInPeriod(instance, settings.work_windows || {})) continue;
+    if (!(instance.duration_hours > 0)) continue;
     schedulablePool.push({ ...instance });
+  }
+
+  // Only the time not yet worked, or being worked right now, still needs planning
+  for (let i = schedulablePool.length - 1; i >= 0; i--) {
+    const item = schedulablePool[i];
+    let doneMs = creditedMs(sessions, item.id);
+    if (running && running.item_key === item.id) {
+      doneMs += new Date(running.planned_end).getTime() - new Date(running.start).getTime();
+    }
+    if (doneMs <= 0) continue;
+    const left = item.duration_hours - doneMs / 3600000;
+    if (left > 0.001) item.duration_hours = left;
+    else schedulablePool.splice(i, 1);
   }
 
   // ── PHASE 5: Scoring ─────────────────────────────────────
@@ -525,7 +571,18 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
   }
 
   // ── PHASE 7: Priority-Aware Topological Queue ──────────
+  const hasWindowedTag = (task) => (task.tag_ids || []).some(id => {
+    const tag = tagById.get(id);
+    return tag && tag.time_window_mode && tag.time_window_mode !== 'none';
+  });
+  for (const task of schedulablePool) {
+    task._windowed = hasWindowedTag(task) ? 0 : 1;
+  }
+
   const compareTasks = (a, b) => {
+    if (a._windowed !== b._windowed) {
+      return a._windowed - b._windowed;
+    }
     if (a._eff_alert_order !== b._eff_alert_order) {
       return a._eff_alert_order - b._eff_alert_order;
     }
@@ -577,6 +634,38 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
     priorityQueue.push(...remaining);
   }
 
+  // A light day: limited time today for anything not due, starting with something small
+  const light = lightDay(live.events || [], todayStr);
+  const isDueToday = (task) => Boolean(task.deadline) && formatDateISO(task.deadline) <= todayStr;
+  let lightSlotsLeft = Infinity;
+  if (light) {
+    const since = new Date(light.start).getTime();
+    const workedMs = sessions
+      .filter(s => s.status !== 'skipped' && new Date(s.start).getTime() >= since)
+      .reduce((sum, s) => sum + Math.max(0, new Date(s.end || s.planned_end).getTime() - new Date(s.start).getTime()), 0);
+    lightSlotsLeft = light.closed ? 0 : Math.max(0, Math.floor((light.budget_minutes - workedMs / 60000) / (slotSizeHours * 60)));
+    // Work due today is always planned, and uses up the allowance first
+    for (const task of schedulablePool) {
+      if (!light.closed && isDueToday(task)) lightSlotsLeft -= Math.ceil(task.duration_hours / slotSizeHours);
+    }
+    lightSlotsLeft = Math.max(0, lightSlotsLeft);
+
+    if (light.type === 'fresh_start' && !running && !light.closed) {
+      const ready = priorityQueue.filter(t => prereqsByItem.get(t.id).length === 0);
+      const due = ready.filter(isDueToday);
+      const first = (due.length ? due : ready).sort((a, b) => a.duration_hours - b.duration_hours)[0];
+      if (first) priorityQueue.unshift(...priorityQueue.splice(priorityQueue.indexOf(first), 1));
+    }
+  }
+
+  // Where each item sat last time, so that it stays there unless forced to move
+  const previousByItem = new Map();
+  for (const b of live.previousBlocks || []) {
+    if (!b.item_key || b.is_current || b.is_locked) continue;
+    if (!previousByItem.has(b.item_key)) previousByItem.set(b.item_key, []);
+    previousByItem.get(b.item_key).push([new Date(b.start).getTime(), new Date(b.end).getTime()]);
+  }
+
   // ── PHASE 8: Allocate Slots (Greedy Fill) ──────────────
   // Items that did not fully fit: nothing that depends on them can be scheduled
   const unfinishedKeys = new Set();
@@ -608,8 +697,8 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
       targetTag = windowedTaskTags.sort((a, b) => getDepth(b.id) - getDepth(a.id))[0];
     }
 
-    // Earliest start enforced by hard dependencies
-    let earliestStartMs = nowMs;
+    // Earliest start enforced by hard dependencies and "not today"
+    let earliestStartMs = task.not_before ? Math.max(nowMs, new Date(task.not_before).getTime()) : nowMs;
     for (const { key } of prereqs) {
       const prereqEndMs = taskEndTimeMap.get(key);
       if (prereqEndMs !== undefined && prereqEndMs > earliestStartMs) {
@@ -629,6 +718,9 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
 
     const filterSlots = (slotsToScan, dayAllowed, maxEndMs, limit) => {
       const result = [];
+      let todayCount = 0;
+      // Work that cannot be split must fit the light-day allowance whole
+      const todayLimit = !task.splittable && slotsNeeded > lightSlotsLeft ? 0 : lightSlotsLeft;
       for (let i = 0; i < slotsToScan.length; i++) {
         const s = slotsToScan[i];
         if (s.startMs < earliestStartMs) continue;
@@ -637,13 +729,15 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
         if (hasTagWindow) {
           if (s.tagReserved && s.tagReservedId !== targetTag.id && !targetAncestorIds.includes(s.tagReservedId)) continue;
           if (!s.matchingTagIds || !s.matchingTagIds.has(targetTag.id)) continue;
-        } else {
-          if (s.tagReserved) continue;
-          if (s.matchingTagIds && s.matchingTagIds.size > 0) continue;
+        } else if (s.tagReserved) {
+          // Dedicated windows stay exclusive; other windows give their leftovers
+          continue;
         }
         if (!task.ignore_breaks && s.is_break) continue;
         if (Array.isArray(task.allowed_cumulative_days) && !task.allowed_cumulative_days.includes(s.dayOfWeek)) continue;
         if (dayAllowed && !dayAllowed(s.dateStr)) continue;
+        if (light && s.dateStr === todayStr && (light.closed || (!isDueToday(task) && todayCount >= todayLimit))) continue;
+        if (s.dateStr === todayStr) todayCount++;
         result.push(s);
         if (limit && result.length >= limit) break;
       }
@@ -655,7 +749,8 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
       ? (slotsByDate.get(scheduledOccDateStr) || [])
       : basePool;
 
-    const scanLimit = task.splittable ? slotsNeeded : 0;
+    const previous = previousByItem.get(task.id);
+    const scanLimit = task.splittable && !previous ? slotsNeeded : 0;
     const onOwnDay = scheduledOccDateStr ? (dateStr) => dateStr === scheduledOccDateStr : null;
     let candidateSlots = filterSlots(sourceSlots, onOwnDay, deadlineMs, scanLimit);
 
@@ -667,10 +762,20 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
 
     let allocated = [];
 
+    const kept = previous
+      ? candidateSlots.filter(s => previous.some(([from, to]) => s.startMs >= from && s.endMs <= to))
+      : [];
+
     if (task.splittable) {
-      allocated = takeFirstN(candidateSlots, slotsNeeded);
+      allocated = takeFirstN(kept, slotsNeeded);
+      if (allocated.length < slotsNeeded) {
+        const used = new Set(allocated);
+        allocated = allocated
+          .concat(takeFirstN(candidateSlots.filter(s => !used.has(s)), slotsNeeded - allocated.length))
+          .sort((a, b) => a.startMs - b.startMs);
+      }
     } else {
-      allocated = findFirstContiguousBlock(candidateSlots, slotsNeeded);
+      allocated = findFirstContiguousBlock(kept, slotsNeeded) || findFirstContiguousBlock(candidateSlots, slotsNeeded);
       if (!allocated) {
         allocated = takeFirstN(candidateSlots, slotsNeeded);
         if (allocated.length > 0) {
@@ -695,6 +800,9 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
     }
 
     markSlotsOccupied(allocated);
+    if (light && !isDueToday(task)) {
+      lightSlotsLeft -= allocated.filter(s => s.dateStr === todayStr).length;
+    }
 
     if (allocated.length < slotsNeeded) unfinishedKeys.add(task.id);
     if (allocated.length > 0) {
@@ -708,6 +816,8 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
       scheduledBlocks.push({
         id: buildStableBlockId(task, partIdx),
         task_id: task.parent_task_id || task.id,
+        item_key: task.id,
+        occurrence_id: task.occurrence_id || null,
         tag_id: targetTag ? targetTag.id : (Array.isArray(task.tag_ids) && task.tag_ids[0] ? task.tag_ids[0] : null),
         start: part.start,
         end: part.end,

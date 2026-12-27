@@ -1,4 +1,4 @@
-import { advanceRecurrenceOccurrence, getDayOfWeekIndex, formatDateISO, parseHHMM } from '../utils/date-utils.js';
+import { advanceRecurrenceOccurrence, getDayOfWeekIndex, formatDateISO, parseHHMM, occurrenceId } from '../utils/date-utils.js';
 
 /**
  * Pure engine helper to process recurring tasks and generate scheduled instances for the horizon.
@@ -10,7 +10,7 @@ import { advanceRecurrenceOccurrence, getDayOfWeekIndex, formatDateISO, parseHHM
  * @param {Function} ulidGen - ULID generator
  * @returns {{ instances: Array, lockedRecurringBlocks: Array }}
  */
-export function processRecurrence(tasks = [], now, horizon, ulidGen = () => Math.random().toString(36).substr(2, 9)) {
+export function processRecurrence(tasks = [], now, horizon, ulidGen = () => Math.random().toString(36).substr(2, 9), handled = new Set()) {
   const instances = [];
   const lockedRecurringBlocks = [];
   const nowMs = new Date(now).getTime();
@@ -48,8 +48,15 @@ export function processRecurrence(tasks = [], now, horizon, ulidGen = () => Math
     let cycleLimit = 0;
     while (occurrence.getTime() <= horizonMs && cycleLimit < 100 && generatedCount < remainingRepeats) {
       cycleLimit++;
-      generatedCount++;
       const occIso = occurrence.toISOString();
+      const occId = occurrenceId(task.id, rule, occurrence);
+      // Repeats already done, skipped or moved are not planned again
+      if (handled.has(occId)) {
+        previous = occurrence;
+        occurrence = advanceRecurrenceOccurrence(occurrence, rule);
+        continue;
+      }
+      generatedCount++;
 
       if (task.manual_schedule && task.manual_schedule.start && task.manual_schedule.end) {
         // Locked recurring task: map time-of-day onto occurrence day
@@ -69,6 +76,8 @@ export function processRecurrence(tasks = [], now, horizon, ulidGen = () => Math
           end: lockEnd,
           is_locked: true,
           is_recurring: true,
+          item_key: `${task.id}:occ:${occIso}`,
+          occurrence_id: occId,
           alert_level: 'none',
           is_split_part: false,
           split_index: 0
@@ -83,6 +92,7 @@ export function processRecurrence(tasks = [], now, horizon, ulidGen = () => Math
           recurrence: null, // Instances themselves don't recur
           is_recurring_instance: true,
           scheduled_occurrence: occIso,
+          occurrence_id: occId,
           previous_occurrence: previous.toISOString()
         };
         instances.push(instance);

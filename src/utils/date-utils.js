@@ -357,12 +357,26 @@ export function advanceRecurrenceOccurrence(currentDate, rule) {
 }
 
 /**
+ * Identifier of one repeat of a routine. Built from task and date so that two
+ * devices marking the same repeat agree. Hourly routines need the time too.
+ * @param {string} taskId
+ * @param {Object} rule
+ * @param {Date|string} occurrence
+ * @returns {string}
+ */
+export function occurrenceId(taskId, rule, occurrence) {
+  const when = rule?.type === 'hourly' ? new Date(occurrence).toISOString() : formatDateISO(occurrence);
+  return `${taskId}:${when}`;
+}
+
+/**
  * Checks for missed occurrences for a recurring task and computes new state.
  * @param {Object} task 
  * @param {Date|string} now 
+ * @param {Set<string>} [handled] - Ids of repeats already done, skipped or moved
  * @returns {{ missedCount: number, newNextOccurrence: string, newAccumulatedCount: number }}
  */
-export function checkMissedOccurrences(task, now) {
+export function checkMissedOccurrences(task, now, handled = new Set()) {
   if (!task.recurrence || task.status !== 'active') {
     return {
       missedCount: 0,
@@ -376,12 +390,17 @@ export function checkMissedOccurrences(task, now) {
   let nextOccurrence = rule.next_occurrence ? new Date(rule.next_occurrence) : new Date(task.created_at || now);
 
   let missedCount = 0;
+  let passed = 0;
   while (nextOccurrence.getTime() <= nowMs) {
-    missedCount++;
+    passed++;
+    if (!handled.has(occurrenceId(task.id, rule, nextOccurrence))) missedCount++;
     nextOccurrence = advanceRecurrenceOccurrence(nextOccurrence, rule);
   }
 
   let newAccumulatedCount = task.accumulated_count || 0;
+  if (passed > 0 && missedCount === 0) {
+    return { missedCount: 0, advanced: true, newNextOccurrence: nextOccurrence.toISOString(), newAccumulatedCount };
+  }
   if (missedCount > 0) {
     if (rule.accumulates) {
       const cap = rule.accumulation_cap || 5;
