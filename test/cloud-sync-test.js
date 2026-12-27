@@ -5,6 +5,8 @@
 import { readFileSync } from 'node:fs';
 import { PGlite } from '@electric-sql/pglite';
 import { CloudSync, emptySyncState, fingerprint, keyOf } from '../src/data/cloud-sync.js';
+import { phoneSync } from '../src/android/phone-sync.js';
+import { DEFAULT_MEAL_SLOTS } from '../src/data/idb-adapter.js';
 import { deriveRoutine, keepsBase, sameRecurrenceRule } from '../src/engine/routine-state.js';
 
 let passed = 0;
@@ -266,6 +268,58 @@ console.log('--- Testing cloud sync ---');
   assert(await a.sync.pending() === 0, 'Unlinking during an in-flight sync leaves outbox empty');
   const linked = await a.sync.preview(ALICE);
   assert(!linked.linked, 'Unlinking during an in-flight sync keeps device unlinked');
+}
+
+{
+  // The phone's storage, through the functions Kotlin provides
+  await reset();
+  const web = device();
+  web.put('tasks', task('from-web')).put('settings', { id: 'accent_color', value: '#000000' });
+  await web.sync.link(ALICE);
+
+  const rows = new Map();
+  let version = 0;
+  let interrupt = false;
+  const set = (collection, id, data) => rows.set(keyOf(collection, id), { collection, id, data });
+  set('settings', 'user_settings', { key: 'user_settings', accent_color: '#6366F1', vercel_sync: { enabled: false } });
+  const remote = remoteFor(ALICE);
+  set('meal_slots', 'breakfast', { ...DEFAULT_MEAL_SLOTS[0] });
+  set('meal_slots', 'lunch', { ...DEFAULT_MEAL_SLOTS[1], preferred_time: '14:00' });
+  const phone = phoneSync({
+    load: () => JSON.stringify({ version, rows: [...rows.values()] }),
+    save(changes, seen) {
+      // Something else writes between reading and saving, once
+      if (interrupt) { interrupt = false; set('tasks', 'typed-meanwhile', task('typed-meanwhile')); version++; }
+      if (seen !== version) return false;
+      for (const c of JSON.parse(changes)) {
+        if (c.data === null) rows.delete(keyOf(c.collection, c.id));
+        else set(c.collection, c.id, c.data);
+      }
+      version++;
+      return true;
+    },
+    push: async changes => JSON.stringify(await remote.push(JSON.parse(changes))),
+    pull: async (after, limit) => JSON.stringify(await remote.pull(after, limit))
+  });
+
+  await phone.link(ALICE, 'merge');
+  assert(rows.has('tasks/from-web'), 'The phone receives the web\'s tasks');
+  assert(rows.get('settings/user_settings').data.accent_color === '#000000' && rows.get('settings/user_settings').data.vercel_sync,
+    'Cloud settings land in the phone\'s single settings record, keeping its own');
+
+  assert(!rows.has('meal_slots/breakfast') && rows.has('meal_slots/lunch'),
+    'An untouched starting meal the account lacks is not brought back; an edited one is kept');
+
+  set('tasks', 'from-phone', task('from-phone'));
+  rows.delete('tasks/from-web');
+  version++;
+  interrupt = true;
+  await phone.sync();
+  await web.sync.sync();
+  assert(web.get('tasks', 'from-phone') && !web.get('tasks', 'from-web'), 'Additions and deletions on the phone reach the web');
+  await phone.sync();
+  await web.sync.sync();
+  assert(rows.has('tasks/typed-meanwhile') && web.get('tasks', 'typed-meanwhile'), 'A write during a sync is kept and sent');
 }
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);

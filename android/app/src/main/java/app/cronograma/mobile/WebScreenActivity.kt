@@ -28,8 +28,8 @@ class Bridge(private val store: Store) {
 }
 
 /**
- * One of the web app's screens, from files inside the app. The app has no internet
- * permission, so nothing here can load from, or send to, anywhere else.
+ * One of the web app's screens, from files inside the app. Requests to anywhere
+ * else are refused, so nothing here can load from, or send to, the internet.
  */
 class WebScreenActivity : ComponentActivity() {
     private val origin = "https://appassets.androidplatform.net"
@@ -47,7 +47,11 @@ class WebScreenActivity : ComponentActivity() {
             settings.domStorageEnabled = true
             addJavascriptInterface(Bridge(Store.get(context)), "CronoAndroid")
             webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) = assets.shouldInterceptRequest(request.url)
+                // Only files inside the app: anything else gets an empty answer
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
+                    assets.shouldInterceptRequest(request.url)
+                        ?: if (request.url.toString().startsWith("$origin/")) null
+                        else WebResourceResponse("text/plain", "utf-8", "".byteInputStream())
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = !request.url.toString().startsWith("$origin/")
             }
             webChromeClient = object : WebChromeClient() {

@@ -22,7 +22,7 @@ gradlew.bat installDebug
 |---|---|
 | Done with the app's process stopped: save, run the engine, refresh | About 1.9 s from the broadcast; 1.2 s of it in the app (engine 0.9 s on a cold start) |
 | The same with the app already running | About 40 ms |
-| Tag screen offline inside the app, saving to the phone's database | Works; the native list updates at once. The app has no internet permission |
+| Tag screen offline inside the app, saving to the phone's database | Works; the native list updates at once. Its requests to outside addresses are refused |
 
 So QuickJS is good enough and the engine is not ported to Kotlin. Still unmeasured: a real-sized database, and a release build. A debug-only broadcast runs the widget's Done from a PC:
 
@@ -31,8 +31,27 @@ adb shell am broadcast -n app.cronograma.mobile/.DebugDoneReceiver
 adb logcat -s CronoProof
 ```
 
-## Proof-only parts, to replace in the next steps
-- `DemoData.kt` fills the database with made-up data. Real data arrives with sign-in and sync.
+## Sign-in and sync
+
+The build reads `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` from the repository's `.env.local`, the same file the web app uses. In Supabase, under **Authentication → URL Configuration → Redirect URLs**, add:
+
+```
+app.cronograma.mobile://auth
+```
+
+- The sync rules are the web's (`src/data/cloud-sync.js`), run by QuickJS over the phone's database (`src/android/phone-sync.js`). Kotlin only signs in and makes the two network calls.
+- It syncs when the app opens, soon after a change made on the phone (waiting for a connection if needed), and every 15 minutes, which is the shortest Android allows. Changes from other devices do not arrive instantly while the app is closed; that needs push messages.
+- Sign-in tokens are in the app's private storage, which backups leave out.
+
+To try sync without a real account, run a stand-in server on the PC, forward its port with `adb reverse`, and point a debug build at it:
+
+```
+adb shell am broadcast -n app.cronograma.mobile/.DebugCloudReceiver --es url http://127.0.0.1:54321 --es key test --es user <uuid>
+```
+
+`adb shell pm clear app.cronograma.mobile` removes the test setting and data.
+
+## Still to replace
 - `MainActivity.kt` is a stand-in for the native screens.
 - The package id `app.cronograma.mobile` becomes permanent on the first upload to Google Play.
 - The web screens load fonts from Google on the web; inside the app they fall back to the system font.

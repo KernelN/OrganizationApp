@@ -12,6 +12,7 @@
  */
 import { routineBase, DERIVED_FIELDS } from '../engine/routine-state.js';
 import { reconcile } from './sync-reconcile.js';
+import { DEFAULT_MEAL_SLOTS } from './idb-adapter.js';
 
 export const COLLECTIONS = ['tasks', 'tags', 'dependencies', 'time_logs', 'work_sessions', 'day_events', 'meal_slots', 'occurrences', 'settings'];
 /** Settings that belong to one device. */
@@ -41,6 +42,10 @@ export function fingerprint(collection, data) {
   }
   return stable(data);
 }
+
+/** A meal every new install starts with, never edited. */
+const isStartingMeal = ({ collection, data }) => collection === 'meal_slots' &&
+  DEFAULT_MEAL_SLOTS.some(meal => stable(meal) === stable(data));
 
 /** Queues every local change since the last look. Changes `snapshot` and returns the writes. */
 function capture(snapshot, now) {
@@ -166,7 +171,10 @@ export class CloudSync {
       const deletes = [];
       for (const [key, record] of Object.entries(snapshot.records)) {
         const row = inCloud.get(key);
-        const gone = row ? row.deleted : mode === 'replace' && record.collection !== 'settings';
+        // An account with data that lacks a starting meal had it removed: don't bring it back
+        const gone = row
+          ? row.deleted
+          : (mode === 'replace' && record.collection !== 'settings') || (rows.length > 0 && isStartingMeal(record));
         if (gone) {
           delete snapshot.records[key];
           deletes.push(record);

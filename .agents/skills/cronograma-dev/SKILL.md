@@ -321,6 +321,7 @@ The user picks ONE accent hex color. `src/utils/color-utils.js` decomposes it to
 - Build notes are in `android/README.md`. Run `npm run build:android` after changing anything under `src/`.
 - The phone's Room database (one `records` table) is the only copy of the data. Reused web screens reach it through `src/data/android-adapter.js`, which gives `IndexedDBAdapter`'s logic a bridged `db`; add DAL behaviour there once, not in Kotlin.
 - When `appState.embedded`, the web app does not run the day, sync or a service worker.
+- Sync on the phone is `cloud-sync.js` through `src/android/phone-sync.js`. Change sync rules there once; Kotlin only signs in and calls Supabase.
 - `src/android/engine-entry.js` is what Kotlin runs in QuickJS. Code it imports must stay free of browser APIs.
 
 ---

@@ -35,8 +35,21 @@ interface Records {
 abstract class Store : RoomDatabase() {
     abstract fun records(): Records
 
+    /** Counts writes, so work computed from an older read can be redone instead of saved. */
+    var version = 0L
+        private set
+
+    @Synchronized
+    fun writeIf(changes: JSONArray, seen: Long): Boolean {
+        if (seen != version) return false
+        write(changes)
+        return true
+    }
+
     /** Applies [{collection, id, data}] together; null data deletes, `clear` empties a collection. */
+    @Synchronized
     fun write(changes: JSONArray) = runInTransaction {
+        version++
         for (i in 0 until changes.length()) {
             val change = changes.getJSONObject(i)
             val collection = change.getString("collection")
