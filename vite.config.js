@@ -5,6 +5,8 @@ export default defineConfig({
   base: './',
   root: 'src',
   publicDir: '../public',
+  // .env files live at the repo root, not in `root`
+  envDir: '..',
   build: {
     outDir: '../dist',
     emptyOutDir: true,
