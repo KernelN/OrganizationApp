@@ -29,8 +29,17 @@ export function processRecurrence(tasks = [], now, horizon, ulidGen = () => Math
     let occurrence = rule.next_occurrence ? new Date(rule.next_occurrence) : new Date(task.created_at || now);
 
     // If occurrence is in the past, advance to next future occurrence
+    let previous = null;
     while (occurrence.getTime() < nowMs) {
+      previous = occurrence;
       occurrence = advanceRecurrenceOccurrence(occurrence, rule);
+    }
+
+    // The repeat before the first one bounds how early it may be done. With no past
+    // repeat to go by, assume the same spacing as the following one.
+    if (!previous) {
+      const spacingMs = advanceRecurrenceOccurrence(occurrence, rule).getTime() - occurrence.getTime();
+      previous = new Date(occurrence.getTime() - spacingMs);
     }
 
     let generatedCount = 0;
@@ -73,11 +82,13 @@ export function processRecurrence(tasks = [], now, horizon, ulidGen = () => Math
           deadline: occIso,
           recurrence: null, // Instances themselves don't recur
           is_recurring_instance: true,
-          scheduled_occurrence: occIso
+          scheduled_occurrence: occIso,
+          previous_occurrence: previous.toISOString()
         };
         instances.push(instance);
       }
 
+      previous = occurrence;
       occurrence = advanceRecurrenceOccurrence(occurrence, rule);
     }
 

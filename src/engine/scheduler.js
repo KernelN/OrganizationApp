@@ -1,5 +1,4 @@
-import { generateTimeSlots, formatDateISO, parseHHMMToMins } from '../utils/date-utils.js';
-import { buildDependencyGraph } from './dependency-resolver.js';
+import { generateTimeSlots, formatDateISO, parseHHMMToMins, getDayName } from '../utils/date-utils.js';
 import { computeAlertLevel, computeSlack } from './alert-evaluator.js';
 import { expandManualWindows, generateAutoWindows, subtractTimeWindows } from './tag-window-expander.js';
 import { takeFirstN, findFirstContiguousBlock, markSlotsOccupied } from './slot-allocator.js';
@@ -55,6 +54,34 @@ function buildStableBlockId(task, partIndex) {
     return `${baseTaskId}:occ:${task.scheduled_occurrence}:${partIndex}`;
   }
   return `${baseTaskId}:once:${partIndex}`;
+}
+
+/**
+ * A routine repeat belongs to the days after the previous repeat, up to its own day.
+ * @param {Object} instance - Recurring instance
+ * @param {string} dateStr - Local YYYY-MM-DD
+ * @returns {boolean}
+ */
+function isInRepeatPeriod(instance, dateStr) {
+  const ownDay = formatDateISO(instance.scheduled_occurrence);
+  return dateStr === ownDay || (dateStr > formatDateISO(instance.previous_occurrence) && dateStr < ownDay);
+}
+
+/**
+ * Whether any day of a repeat's period has work hours at all. A repeat without
+ * any cannot happen, so it is left out instead of being reported as a shortfall.
+ * @param {Object} instance - Recurring instance
+ * @param {Object} workWindows
+ * @returns {boolean}
+ */
+function hasWorkDayInPeriod(instance, workWindows) {
+  const day = new Date(instance.scheduled_occurrence);
+  // Seven days cover every weekday, however long the period is
+  for (let i = 0; i < 7 && isInRepeatPeriod(instance, formatDateISO(day)); i++) {
+    if ((workWindows[getDayName(day)] || []).length > 0) return true;
+    day.setDate(day.getDate() - 1);
+  }
+  return false;
 }
 
 /**
@@ -173,7 +200,8 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
     const endMs = new Date(recBlock.end).getTime();
 
     markOverlappingSlotsOccupied(startMs, endMs);
-    recordTaskEnd(recBlock.task_id, endMs);
+    // Recorded per repeat: dependents wait for one repeat, not the last in the horizon
+    recordTaskEnd(recBlock.id, endMs);
     scheduledBlocks.push(recBlock);
   }
 
@@ -360,6 +388,11 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
     }
   }
 
+  // Slots are indexed tag by tag, so restore time order within each tag
+  for (const list of slotsByTagId.values()) {
+    list.sort((a, b) => a.startMs - b.startMs);
+  }
+
   // ── PHASE 4: Handle Recurring Tasks ────────────────────
   const schedulablePool = [];
 
@@ -372,6 +405,7 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
 
   // 4b. Add recurring & catch-up instances generated for the horizon
   for (const instance of recurringInstances) {
+    if (instance.is_recurring_instance && !hasWorkDayInPeriod(instance, settings.work_windows || {})) continue;
     schedulablePool.push({ ...instance });
   }
 
@@ -386,23 +420,61 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
   }
 
   // ── PHASE 6: Resolve Dependencies & Propagate Urgency ──
-  const depGraph = buildDependencyGraph(dependencies, schedulablePool);
   const poolById = new Map();
   for (const t of schedulablePool) {
     poolById.set(t.id, t);
   }
 
-  // Lookup all hard prerequisites (including locked tasks outside schedulablePool)
-  const hardPrereqsByTask = new Map();
-  for (const dep of dependencies) {
-    if (dep.type === 'hard') {
-      let set = hardPrereqsByTask.get(dep.task_id);
-      if (!set) {
-        set = new Set();
-        hardPrereqsByTask.set(dep.task_id, set);
-      }
-      set.add(dep.depends_on_id);
+  // A dependency on a routine means one of its repeats. List them in time order.
+  const repeatsByTask = new Map();
+  const addRepeat = (taskId, key, when) => {
+    let list = repeatsByTask.get(taskId);
+    if (!list) {
+      list = [];
+      repeatsByTask.set(taskId, list);
     }
+    list.push({ key, dateStr: formatDateISO(when), ms: new Date(when).getTime() });
+  };
+  for (const t of schedulablePool) {
+    if (t.is_recurring_instance) addRepeat(t.parent_task_id, t.id, t.scheduled_occurrence);
+  }
+  for (const block of lockedRecurringBlocks) {
+    addRepeat(block.task_id, block.id, block.start);
+  }
+  // With only a backlog left, the first catch-up stands for the routine
+  for (const t of schedulablePool) {
+    if (t.is_catchup_instance && !repeatsByTask.has(t.parent_task_id)) addRepeat(t.parent_task_id, t.id, horizon);
+  }
+  for (const list of repeatsByTask.values()) {
+    list.sort((a, b) => a.ms - b.ms);
+  }
+
+  // Which scheduled item a dependent waits for: a routine dependent takes the latest
+  // prerequisite repeat up to its own day, anything else takes the next one.
+  const resolvePrereqKey = (prereqId, dependent) => {
+    const repeats = repeatsByTask.get(prereqId);
+    if (!repeats) return prereqId;
+    if (!dependent.scheduled_occurrence) return repeats[0].key;
+    const ownDay = formatDateISO(dependent.scheduled_occurrence);
+    let key = null;
+    for (const r of repeats) {
+      if (r.dateStr > ownDay) break;
+      key = r.key;
+    }
+    return key;
+  };
+
+  // Hard prerequisites of every schedulable item (locked prerequisites included)
+  const prereqsByItem = new Map();
+  for (const t of schedulablePool) {
+    const taskId = t.parent_task_id || t.id;
+    const prereqs = [];
+    for (const dep of dependencies) {
+      if (dep.type !== 'hard' || dep.task_id !== taskId) continue;
+      const key = resolvePrereqKey(dep.depends_on_id, t);
+      if (key) prereqs.push({ key, taskId: dep.depends_on_id });
+    }
+    prereqsByItem.set(t.id, prereqs);
   }
 
   // Build hard dependency adjacency within schedulablePool: prereq -> dependents
@@ -412,11 +484,11 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
     hardDependents.set(t.id, []);
     hardInDegree.set(t.id, 0);
   }
-  for (const [taskId, deps] of depGraph.entries()) {
-    for (const dep of deps) {
-      if (dep.type === 'hard' && hardDependents.has(dep.depends_on_id)) {
-        hardDependents.get(dep.depends_on_id).push(taskId);
-        hardInDegree.set(taskId, (hardInDegree.get(taskId) || 0) + 1);
+  for (const [itemId, prereqs] of prereqsByItem) {
+    for (const { key } of prereqs) {
+      if (hardDependents.has(key)) {
+        hardDependents.get(key).push(itemId);
+        hardInDegree.set(itemId, hardInDegree.get(itemId) + 1);
       }
     }
   }
@@ -427,11 +499,11 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
     const queue = [task.id];
     while (queue.length > 0) {
       const currId = queue.shift();
-      const deps = depGraph.get(currId) || [];
-      for (const dep of deps) {
-        if (dep.type === 'hard' && !visited.has(dep.depends_on_id)) {
-          visited.add(dep.depends_on_id);
-          const prereq = poolById.get(dep.depends_on_id);
+      const prereqs = prereqsByItem.get(currId) || [];
+      for (const { key } of prereqs) {
+        if (!visited.has(key)) {
+          visited.add(key);
+          const prereq = poolById.get(key);
           if (prereq) {
             if (task._eff_alert_order < prereq._eff_alert_order) {
               prereq._eff_alert_order = task._eff_alert_order;
@@ -506,7 +578,25 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
   }
 
   // ── PHASE 8: Allocate Slots (Greedy Fill) ──────────────
+  // Items that did not fully fit: nothing that depends on them can be scheduled
+  const unfinishedKeys = new Set();
+  const titleById = new Map(tasks.map(t => [t.id, t.title]));
+
   for (const task of priorityQueue) {
+    const prereqs = prereqsByItem.get(task.id);
+    const blocker = prereqs.find(p => unfinishedKeys.has(p.key));
+    if (blocker) {
+      unfinishedKeys.add(task.id);
+      task._alert_level = 'red';
+      alerts.push({
+        task_id: task.parent_task_id || task.id,
+        level: 'red',
+        message: `Task "${task.title}" is waiting for "${titleById.get(blocker.taskId)}", which does not fit.`,
+        deficit_hours: task.duration_hours
+      });
+      continue;
+    }
+
     const taskTags = Array.isArray(task.tag_ids)
       ? task.tag_ids.map(id => tagById.get(id)).filter(Boolean)
       : [];
@@ -520,13 +610,10 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
 
     // Earliest start enforced by hard dependencies
     let earliestStartMs = nowMs;
-    const hardPrereqs = hardPrereqsByTask.get(task.id) || hardPrereqsByTask.get(task.parent_task_id);
-    if (hardPrereqs) {
-      for (const prereqId of hardPrereqs) {
-        const prereqEndMs = taskEndTimeMap.get(prereqId);
-        if (prereqEndMs !== undefined && prereqEndMs > earliestStartMs) {
-          earliestStartMs = prereqEndMs;
-        }
+    for (const { key } of prereqs) {
+      const prereqEndMs = taskEndTimeMap.get(key);
+      if (prereqEndMs !== undefined && prereqEndMs > earliestStartMs) {
+        earliestStartMs = prereqEndMs;
       }
     }
 
@@ -540,7 +627,7 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
 
     const slotsNeeded = Math.ceil(task.duration_hours / slotSizeHours);
 
-    const filterSlots = (slotsToScan, restrictToOccDate, maxEndMs, limit) => {
+    const filterSlots = (slotsToScan, dayAllowed, maxEndMs, limit) => {
       const result = [];
       for (let i = 0; i < slotsToScan.length; i++) {
         const s = slotsToScan[i];
@@ -556,7 +643,7 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
         }
         if (!task.ignore_breaks && s.is_break) continue;
         if (Array.isArray(task.allowed_cumulative_days) && !task.allowed_cumulative_days.includes(s.dayOfWeek)) continue;
-        if (restrictToOccDate && s.dateStr !== restrictToOccDate) continue;
+        if (dayAllowed && !dayAllowed(s.dateStr)) continue;
         result.push(s);
         if (limit && result.length >= limit) break;
       }
@@ -569,12 +656,13 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
       : basePool;
 
     const scanLimit = task.splittable ? slotsNeeded : 0;
-    let candidateSlots = filterSlots(sourceSlots, scheduledOccDateStr, deadlineMs, scanLimit);
+    const onOwnDay = scheduledOccDateStr ? (dateStr) => dateStr === scheduledOccDateStr : null;
+    let candidateSlots = filterSlots(sourceSlots, onOwnDay, deadlineMs, scanLimit);
 
-    // Fallback: If scheduled_occurrence day was full, allow any candidate slot up to deadline
+    // Fallback: if the repeat's own day has no room, use an earlier day of its period only
     if (candidateSlots.length === 0 && task.scheduled_occurrence) {
       const occDeadlineMs = task.deadline ? new Date(task.deadline).getTime() : Infinity;
-      candidateSlots = filterSlots(basePool, null, occDeadlineMs, scanLimit);
+      candidateSlots = filterSlots(basePool, (dateStr) => isInRepeatPeriod(task, dateStr), occDeadlineMs, scanLimit);
     }
 
     let allocated = [];
@@ -608,12 +696,9 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
 
     markSlotsOccupied(allocated);
 
+    if (allocated.length < slotsNeeded) unfinishedKeys.add(task.id);
     if (allocated.length > 0) {
-      const lastEndMs = allocated[allocated.length - 1].endMs;
-      recordTaskEnd(task.id, lastEndMs);
-      if (task.parent_task_id) {
-        recordTaskEnd(task.parent_task_id, lastEndMs);
-      }
+      recordTaskEnd(task.id, allocated[allocated.length - 1].endMs);
     }
 
     // Merge contiguous allocated slots into single blocks with stable deterministic IDs

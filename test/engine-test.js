@@ -344,5 +344,103 @@ console.log('--- Testing Phase 1 Engine Fixes ---');
   );
 }
 
+/** Small builders shared by the dependency, routine and tag-order tests below. */
+const simpleTask = (id, extra = {}) => ({
+  id, title: id, status: 'active', duration_hours: 1, splittable: true, tag_ids: [], ...extra
+});
+const routine = (id, type, firstOccurrence, extra = {}) =>
+  simpleTask(id, { recurrence: { type, interval: 1, next_occurrence: firstOccurrence }, ...extra });
+const hardDep = (taskId, prereqId) => ({ task_id: taskId, depends_on_id: prereqId, type: 'hard' });
+const blocksOf = (schedule, id) => schedule.blocks.filter(b => b.task_id === id);
+const localDay = iso => new Date(iso).getDate();
+const startsAt = (block, hhmm, dateStr) => Boolean(block) && block.start === localISO(dateStr, hhmm);
+const MONDAY_8AM = localISO('2026-08-10', '08:00');
+
+// ── 8. A routine repeat never piles onto another repeat's day ──────────────
+{
+  const daily = routine('DAILY', 'daily', localISO('2026-08-10', '17:00'));
+  const s = computeSchedule([daily], [], [], BASE_SETTINGS, MONDAY_8AM);
+  const days = blocksOf(s, 'DAILY').map(b => localDay(b.start));
+  assert(days.join() === '10,11,12,13,14', `8a. Daily routine runs once per working day, weekend repeats are not moved (got days ${days.join()})`);
+  assert(s.alerts.length === 0, `8b. Days without work hours raise no alert (got ${s.alerts.length})`);
+
+  // A weekly Sunday routine has its whole week to fit in
+  const weekly = routine('WEEKLY', 'weekly', localISO('2026-08-16', '17:00'));
+  const w = blocksOf(computeSchedule([weekly], [], [], BASE_SETTINGS, MONDAY_8AM), 'WEEKLY');
+  assert(w.length === 1, `8c. Weekly routine falling on a day off is still scheduled earlier that week (got ${w.length})`);
+
+  // A full working day is a real shortfall, not a reason to move the repeat onto today
+  const busy = simpleTask('BUSY', { manual_schedule: { start: localISO('2026-08-11', '09:00'), end: localISO('2026-08-11', '17:00') } });
+  const f = computeSchedule([daily, busy], [], [], BASE_SETTINGS, MONDAY_8AM);
+  assert(blocksOf(f, 'DAILY').filter(b => localDay(b.start) === 10).length === 1, '8d. Repeat of a full day is not stacked onto the day before');
+  assert(f.alerts.some(a => a.task_id === 'DAILY' && a.level === 'red'), '8e. Repeat of a full working day raises a shortfall alert');
+}
+
+// ── 9. Hard dependencies on and between routines ───────────────────────────
+{
+  const a = routine('A', 'daily', localISO('2026-08-10', '17:00'));
+  const b = simpleTask('B', { priority: 5 });
+  const s = computeSchedule([a, b], [], [hardDep('B', 'A')], BASE_SETTINGS, MONDAY_8AM);
+  const [blockA] = blocksOf(s, 'A');
+  const [blockB] = blocksOf(s, 'B');
+  assert(blockA && blockB && blockB.start >= blockA.end, '9a. Task starts after the next repeat of the routine it depends on');
+
+  // A Saturday routine as first repeat cannot happen, so the constraint moves to the next one
+  const sat = routine('SAT', 'daily', localISO('2026-08-15', '17:00'));
+  const o = computeSchedule([sat, b], [], [hardDep('B', 'SAT')], BASE_SETTINGS, localISO('2026-08-14', '18:00'));
+  const [satFirst] = blocksOf(o, 'SAT');
+  const [afterSat] = blocksOf(o, 'B');
+  assert(satFirst && afterSat && afterSat.start >= satFirst.end, '9b. Dependent waits for the first repeat that can actually happen');
+
+  // Routine depending on routine: paired day by day
+  const second = routine('SECOND', 'daily', localISO('2026-08-10', '17:00'), { priority: 5 });
+  const p = computeSchedule([a, second], [], [hardDep('SECOND', 'A')], BASE_SETTINGS, MONDAY_8AM);
+  const firsts = blocksOf(p, 'A');
+  const seconds = blocksOf(p, 'SECOND');
+  assert(
+    seconds.length === 5 && seconds.every((bl, i) => bl.start >= firsts[i].end),
+    '9c. Each repeat starts after the same day repeat of its prerequisite routine'
+  );
+
+  // Locked routine: only the next repeat matters, not the last one in the horizon
+  const locked = routine('LOCKED', 'daily', localISO('2026-08-10', '10:00'), {
+    manual_schedule: { start: localISO('2026-08-10', '10:00'), end: localISO('2026-08-10', '11:00') }
+  });
+  const l = computeSchedule([locked, b], [], [hardDep('B', 'LOCKED')], BASE_SETTINGS, MONDAY_8AM);
+  assert(startsAt(blocksOf(l, 'B')[0], '11:00', '2026-08-10'), '9d. Task starts right after the next repeat of a locked routine');
+}
+
+// ── 10. A prerequisite that does not fit holds back its dependents ─────────
+{
+  const a = simpleTask('A', { duration_hours: 10, deadline: localISO('2026-08-10', '17:00') });
+  const s = computeSchedule(
+    [a, simpleTask('B'), simpleTask('C')], [], [hardDep('B', 'A'), hardDep('C', 'B')], BASE_SETTINGS, MONDAY_8AM
+  );
+  assert(blocksOf(s, 'B').length === 0, '10a. Dependent is not scheduled while its prerequisite does not fit');
+  assert(blocksOf(s, 'C').length === 0, '10b. The hold carries down the chain');
+  assert(s.alerts.some(x => x.task_id === 'B' && x.level === 'red' && x.message.includes('"A"')), '10c. Alert names what the task is waiting for');
+}
+
+// ── 11. Tag windows are filled in time order ───────────────────────────────
+{
+  const manualTag = (id, windows, extra = {}) => ({
+    id, name: id, time_window_mode: 'manual', time_windows: { monday: windows }, ...extra
+  });
+  const task = simpleTask('T', { duration_hours: 2, tag_ids: ['G'] });
+  const s = computeSchedule(
+    [task], [manualTag('G', [{ start: '14:00', end: '16:00' }, { start: '09:00', end: '11:00' }])], [], BASE_SETTINGS, MONDAY_8AM
+  );
+  assert(startsAt(blocksOf(s, 'T')[0], '09:00', '2026-08-10'), '11a. Windows entered out of order are used earliest first');
+
+  const onParent = simpleTask('T', { duration_hours: 2, tag_ids: ['P'], deadline: localISO('2026-08-10', '13:00') });
+  const tags = [
+    manualTag('CH', [{ start: '14:00', end: '16:00' }], { parent_tag_id: 'P' }),
+    manualTag('P', [{ start: '09:00', end: '17:00' }])
+  ];
+  const n = computeSchedule([onParent], tags, [], BASE_SETTINGS, MONDAY_8AM);
+  assert(startsAt(blocksOf(n, 'T')[0], '09:00', '2026-08-10'), '11b. Subtag listed before its parent does not reorder the parent time');
+  assert(n.alerts.length === 0, `11c. No false shortfall before the deadline (got ${n.alerts.length})`);
+}
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

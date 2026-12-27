@@ -289,6 +289,10 @@ The user picks ONE accent hex color. `src/utils/color-utils.js` decomposes it to
    - Sibling subtags under the same parent dynamically slice and subtract their manual windows from the parent window pool using `subtractTimeWindows()`.
    - Scheduler Phase 2 sorts tags topologically by hierarchy depth (prioritizing manual before auto at the same depth) and carves subtag auto windows cleanly from the unreserved parent slices using scoped `subtagDayCursors`.
 
+11. **Routine repeats stay in their period.** A repeat may be done on its own day or, if that day has no room, earlier, but only after the previous repeat's day. A repeat whose period has no work day is left out without an alert.
+12. **Hard dependencies are per repeat.** A dependency on a routine means its next repeat; between two routines, each repeat waits for the latest prerequisite repeat up to its own day. If the prerequisite does not fully fit, the dependent is not scheduled and gets a red alert, and so on down the chain.
+13. **Tag slot lists stay in time order.** Sort them after Phase 3; allocation assumes the earliest slot comes first.
+
 ---
 
 ## 6. DAL Interaction Patterns
