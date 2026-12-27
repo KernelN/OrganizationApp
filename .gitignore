@@ -3,3 +3,4 @@ tools/
 dist/
 .DS_Store
 .env*
+android/app/google-services.json

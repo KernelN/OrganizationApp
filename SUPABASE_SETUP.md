@@ -30,3 +30,21 @@ VITE_SUPABASE_PUBLISHABLE_KEY=sb_publishable_...
 Connecting switches the old Vercel sync off on that device and leaves the Redis copy as it was. Keep it for at least two weeks.
 
 Restoring a backup disconnects Cloud Sync on that device, so you can choose again how to combine it with the cloud.
+
+## Instant alerts on the phone (optional)
+
+Without this, the phone learns of changes made elsewhere at its next sync, within 15 minutes.
+
+**Firebase** (free), at https://console.firebase.google.com
+
+1. Create a project. Google Analytics is not needed.
+2. Add an Android app with the package name `app.cronograma.mobile`. Download `google-services.json` and put it in `android/app/`. Skip the other setup steps it suggests.
+3. In Project settings, under Service accounts, choose **Generate new private key**. This file is a password: keep it out of the project folder.
+
+**Supabase**, in your project's dashboard
+
+4. SQL editor: run `supabase/migrations/002_devices.sql`.
+5. Edge Functions, **Deploy a new function**, **Via Editor**. Name it `notify`, replace the sample with `supabase/functions/notify/index.js`, and deploy. Then in the function's **Settings**, turn **Verify JWT with legacy secret** off: it rejects sign-ins made with the project's newer signing keys. The function itself refuses callers who aren't signed in.
+6. Edge Functions, Secrets: add `FIREBASE_SERVICE_ACCOUNT` with the whole contents of the file from step 3. Then delete that file.
+
+Rebuild and install the Android app, and open it once while signed in.

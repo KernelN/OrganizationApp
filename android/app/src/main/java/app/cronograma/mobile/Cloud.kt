@@ -90,6 +90,18 @@ object Cloud {
     suspend fun pull(context: Context, after: Long, limit: Long): String =
         request(context, "GET", "/rest/v1/records?select=$COLUMNS&seq=gt.$after&order=seq.asc&limit=$limit", null, token(context))
 
+    /** The phones a change on another device should ping. */
+    suspend fun addDevice(context: Context, pushToken: String) {
+        request(
+            context, "POST", "/rest/v1/devices?on_conflict=user_id,token", JSONObject().put("token", pushToken).toString(), token(context),
+            prefer = "resolution=ignore-duplicates"
+        )
+    }
+
+    suspend fun removeDevice(context: Context, pushToken: String) {
+        request(context, "DELETE", "/rest/v1/devices?token=eq.${Uri.encode(pushToken)}", null, token(context))
+    }
+
     fun signOut(context: Context) {
         prefs(context).edit().remove("access").remove("refresh").remove("expires").remove("user_id").remove("email").apply()
     }
@@ -103,7 +115,7 @@ object Cloud {
             .apply()
     }
 
-    private suspend fun request(context: Context, method: String, path: String, body: String?, token: String?): String =
+    private suspend fun request(context: Context, method: String, path: String, body: String?, token: String?, prefer: String? = null): String =
         withContext(Dispatchers.IO) {
             val connection = URL(url(context) + path).openConnection() as HttpURLConnection
             try {
@@ -112,6 +124,7 @@ object Cloud {
                 connection.readTimeout = 30_000
                 connection.setRequestProperty("apikey", key(context))
                 connection.setRequestProperty("Content-Type", "application/json")
+                prefer?.let { connection.setRequestProperty("Prefer", it) }
                 token?.let { connection.setRequestProperty("Authorization", "Bearer $it") }
                 if (body != null) {
                     connection.doOutput = true

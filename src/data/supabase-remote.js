@@ -69,7 +69,12 @@ export async function createSupabaseRemote({ url, key }) {
     },
 
     async push(changes) {
-      return check(await client.rpc('push_changes', { changes }));
+      const rows = check(await client.rpc('push_changes', { changes }));
+      // Phones are told to sync now. Not waited for: they also sync on their own,
+      // so a project without this function loses nothing but speed.
+      const urgent = changes.some(c => c.collection === 'day_events' && !c.deleted);
+      client.functions.invoke('notify', { body: { urgent } }).catch(() => {});
+      return rows;
     },
     async pull(after, limit) {
       return check(await client.from('records').select('collection,id,data,deleted,edited_at,seq')

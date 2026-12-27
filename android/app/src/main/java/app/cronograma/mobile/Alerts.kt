@@ -112,12 +112,18 @@ object Alerts {
         listOf(
             Triple("timers", "Meal and break timers", NotificationManagerCompat.IMPORTANCE_HIGH),
             Triple("blocks", "Task blocks", NotificationManagerCompat.IMPORTANCE_DEFAULT),
-            Triple("countdown", "Countdown while a timer runs", NotificationManagerCompat.IMPORTANCE_LOW),
             Triple("kickoff", "Morning summary", NotificationManagerCompat.IMPORTANCE_DEFAULT),
             Triple("answered", "What a button did", NotificationManagerCompat.IMPORTANCE_LOW)
         ).forEach { (id, name, importance) ->
             manager.createNotificationChannel(NotificationChannelCompat.Builder(id, importance).setName(name).build())
         }
+        // Android keeps low-priority notifications off the lock screen, so this one is
+        // normal priority with its sound and vibration taken away
+        manager.createNotificationChannel(
+            NotificationChannelCompat.Builder("running", NotificationManagerCompat.IMPORTANCE_DEFAULT)
+                .setName("Countdown while a timer runs").setSound(null, null).setVibrationEnabled(false).build()
+        )
+        manager.deleteNotificationChannel("countdown")
     }
 
     private fun broadcast(context: Context, code: Int, intent: Intent) =
@@ -191,7 +197,7 @@ object Alerts {
         val end = Instant.parse(timer.getString("end")).toEpochMilli()
         post(
             context, TIMER,
-            base(context, "countdown").setContentTitle(until(timer))
+            base(context, "running").setContentTitle(until(timer))
                 .setOngoing(true).setOnlyAlertOnce(true).setAutoCancel(false)
                 .setWhen(end).setShowWhen(true).setUsesChronometer(true).setChronometerCountDown(true)
                 .setTimeoutAfter(maxOf(1000, end - System.currentTimeMillis()))

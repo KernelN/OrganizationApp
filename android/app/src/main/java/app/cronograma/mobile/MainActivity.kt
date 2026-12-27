@@ -242,6 +242,7 @@ class MainActivity : ComponentActivity() {
                 OutlinedButton(onClick = { lifecycleScope.launch { Sync.now(applicationContext) } }) { Text("Sync now") }
                 TextButton(onClick = {
                     attempt(null) {
+                        Push.unregister(applicationContext)
                         Sync.run(applicationContext, "unlink")
                         Cloud.signOut(this@MainActivity)
                         account = null
@@ -270,6 +271,7 @@ class MainActivity : ComponentActivity() {
         attempt(null) {
             Cloud.finishSignIn(applicationContext, address)
             account = Cloud.email(this)
+            Push.register(applicationContext)
             Sync.now(applicationContext)
         }
     }
@@ -282,6 +284,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         notificationsAllowed = Alerts.allowed(this)
+        Push.register(applicationContext)
         account = if (Cloud.userId(this) != null) Cloud.email(this) else null
         lifecycleScope.launch {
             if (account == null) google = Cloud.googleEnabled(applicationContext)

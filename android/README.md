@@ -65,13 +65,16 @@ Tags, the full task editor, history and settings are the web's own screens in a 
 
 Without touching the screen: `adb shell "am broadcast -n <package>/app.cronograma.mobile.DebugDoneReceiver --es do cameUp --es args '{\"minutes\":1}'"` starts a one-minute timer (debug builds).
 
+## Instant sync
+
+After the web app saves changes it calls the `notify` Edge Function (`supabase/functions/notify`), which pings the account's phones through Firebase; `Push.kt` then syncs. It needs `app/google-services.json` (not in git) and the steps at the end of `SUPABASE_SETUP.md`. Without them the app builds and syncs every 15 minutes.
+
 ## Testing without touching real data
 
 `gradlew.bat installDebug -Puitest` installs a second copy (`app.cronograma.mobile.uitest`) with its own empty database, beside the signed-in one. Uninstall it afterwards.
 
 ## Still to do
 - The Day and To-do widgets.
-- Alerts for a timer started on another device arrive with the next sync (up to 15 minutes). Instant delivery needs Firebase Cloud Messaging.
 - `USE_EXACT_ALARM` needs a declaration in Play Console (allowed for calendar and timer apps).
 - The package id `app.cronograma.mobile` becomes permanent on the first upload to Google Play.
 - The web screens load fonts from Google on the web; inside the app they fall back to the system font.

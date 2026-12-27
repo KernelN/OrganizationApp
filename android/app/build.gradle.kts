@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -12,6 +14,18 @@ val env: Map<String, String> = rootProject.file("../.env.local").takeIf { it.exi
 val supabaseUrl = env["VITE_SUPABASE_URL"].orEmpty().trimEnd('/')
 val supabaseKey = env["VITE_SUPABASE_PUBLISHABLE_KEY"].orEmpty()
 require(!supabaseKey.startsWith("sb_secret_")) { "That is Supabase's secret key. Use the publishable key." }
+
+// Instant sync, when the Firebase project's file is there. Its values are not secret.
+val firebase: Map<*, *>? = file("google-services.json").takeIf { it.exists() }?.let { JsonSlurper().parse(it) as Map<*, *> }
+val firebaseProject = firebase?.get("project_info") as Map<*, *>?
+val firebaseClient = (firebase?.get("client") as List<*>?)?.filterIsInstance<Map<*, *>>()?.firstOrNull {
+    ((it["client_info"] as Map<*, *>)["android_client_info"] as Map<*, *>)["package_name"] == "app.cronograma.mobile"
+}
+require(firebase == null || firebaseClient != null) { "google-services.json is for another package. Register app.cronograma.mobile in Firebase." }
+val firebaseAppId = (firebaseClient?.get("client_info") as Map<*, *>?)?.get("mobilesdk_app_id") ?: ""
+val firebaseApiKey = ((firebaseClient?.get("api_key") as List<*>?)?.firstOrNull() as Map<*, *>?)?.get("current_key") ?: ""
+val firebaseProjectId = firebaseProject?.get("project_id") ?: ""
+val firebaseSender = firebaseProject?.get("project_number") ?: ""
 
 android {
     namespace = "app.cronograma.mobile"
@@ -29,6 +43,10 @@ android {
         if (project.hasProperty("uitest")) applicationIdSuffix = ".uitest"
         buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
         buildConfigField("String", "SUPABASE_KEY", "\"$supabaseKey\"")
+        buildConfigField("String", "FIREBASE_APP_ID", "\"$firebaseAppId\"")
+        buildConfigField("String", "FIREBASE_API_KEY", "\"$firebaseApiKey\"")
+        buildConfigField("String", "FIREBASE_PROJECT_ID", "\"$firebaseProjectId\"")
+        buildConfigField("String", "FIREBASE_SENDER_ID", "\"$firebaseSender\"")
     }
     buildFeatures {
         compose = true
@@ -52,4 +70,6 @@ dependencies {
     implementation("androidx.webkit:webkit:1.18.0")
     implementation("androidx.work:work-runtime-ktx:2.12.0")
     implementation("io.github.dokar3:quickjs-kt-android:1.1.4")
+    implementation("com.google.firebase:firebase-messaging:26.0.3")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
 }
