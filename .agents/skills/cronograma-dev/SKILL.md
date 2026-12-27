@@ -9,7 +9,20 @@ description: >
 
 # Cronograma Development Skill
 
-> **Always read this before writing code.** For full algorithm pseudo-code, data schemas, and UI wireframes, see [`IMPLEMENTATION_SPEC.md`](file:///e:/Github/Funny%20Things/OrganizationApp/IMPLEMENTATION_SPEC.md).
+> **Always read this before writing code.** For full algorithm pseudo-code, data schemas, and UI wireframes, see `IMPLEMENTATION_SPEC.md` at the repo root. Where the spec and the code disagree (e.g. sync), the code is current.
+
+## 0. Companion Skills
+
+Open these from `.agents/skills/<name>/SKILL.md` when the task matches. This skill wins on any conflict. Origins: `.agents/skills/SOURCES.md`.
+
+| Skill | Use for |
+|---|---|
+| `frontend-design` | New screens or reshaping existing ones |
+| `web-design-guidelines` | Auditing web UI for accessibility and interaction quality |
+| `glance-canonical-layouts` | Android home-screen widget layouts |
+| `glance-appwidget-updates-and-memory` | Android widget state, actions and refresh |
+| `supabase` | Anything touching Supabase (Auth, RLS, Realtime, Edge Functions) |
+| `supabase-postgres-best-practices` | Schema, migrations, indexes, RLS policies |
 
 ---
 
@@ -19,14 +32,15 @@ description: >
 |-------|-----------|-------------|
 | Build | Vite 6+ | `vite.config.js` |
 | UI | Lit 3+ (Web Components) | `src/components/**/*.js` |
-| Routing | `@lit-labs/router` (hash-based SPA) | `src/main.js`, `src/app-shell.js` |
+| Routing | Hand-written `hashchange` switch (`@lit-labs/router` is installed but unused) | `src/app-shell.js` |
 | State | Lit `ReactiveController` + custom event bus | `src/state/app-state.js`, `src/state/event-bus.js` |
 | Storage | IndexedDB via `idb` | `src/data/idb-adapter.js` |
-| Sync | `@octokit/rest` → GitHub private repo | `src/data/github-sync.js` |
+| Sync | Whole-database JSON push/pull → Vercel function → Redis (`github-sync.js` is a deprecated alias) | `src/data/vercel-sync.js`, `api/sync.js` |
 | Scheduler | Web Worker (pure functions) | `src/engine/cronograma.worker.js`, `src/engine/scheduler.js` |
 | PWA | `vite-plugin-pwa` (Workbox) | `vite.config.js`, `public/manifest.json` |
 | IDs | `ulid` | `src/utils/ulid.js` |
-| i18n | `@lit/localize` | `src/i18n/en.json`, `src/i18n/localize.js` |
+| i18n | None yet (`@lit/localize` is installed but unused; strings are inline English) | — |
+| Tests | Plain Node scripts, no runner | `test/*.js` |
 
 ### Data Flow (critical path)
 
@@ -46,9 +60,9 @@ UI Component → AppState.dispatch() → DAL.method() → IndexedDB
 
 2. **Engine is pure.** Files in `src/engine/` are pure functions. They MUST NOT import: DOM APIs, `lit`, `idb`, `@octokit`, `window`, `document`, `localStorage`, or any browser API. They receive data as arguments and return results. This guarantees portability to serverless/backend.
 
-3. **Single-device primary.** GitHub sync is a backup push, not real-time sync. No conflict resolution. Last write wins.
+3. **Sync is last-write-wins on the WHOLE database.** `AppState.debounceSync()` pushes everything 30 s after an edit; pulls happen only at startup and replace all local stores. Two devices in use can silently discard each other's edits. Do not describe it as real-time or merge-safe.
 
-4. **Optimistic in-day scheduling.** The scheduler assumes past time blocks for today were executed. It only schedules from `now` forward. Uncompleted tasks re-enter the pool on the next day.
+4. **In-day scheduling starts at 00:00, not at `now`.** Unfinished tasks can be placed in hours that have already passed today (see Engine Hard Rule 7). This is current behaviour, not a goal: the v2 plan replaces it.
 
 ---
 
