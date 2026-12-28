@@ -32,6 +32,10 @@ export class CronoTaskCard extends LitElement {
         border-color: var(--border-hover);
         box-shadow: var(--shadow-md);
       }
+      .card.held .left-section {
+        opacity: 0.55;
+        filter: grayscale(1);
+      }
       .left-section {
         display: flex;
         align-items: center;
@@ -124,13 +128,17 @@ export class CronoTaskCard extends LitElement {
 
   static properties = {
     task: { type: Object },
-    tags: { type: Array }
+    tags: { type: Array },
+    paused: { type: Boolean },
+    waitingFor: { type: String }
   };
 
   constructor() {
     super();
     this.task = null;
     this.tags = [];
+    this.paused = false;
+    this.waitingFor = '';
   }
 
   _onClick() {
@@ -148,6 +156,11 @@ export class CronoTaskCard extends LitElement {
       bubbles: true,
       composed: true
     }));
+  }
+
+  _onUnlink(e) {
+    e.stopPropagation();
+    this.dispatchEvent(new CustomEvent('crono-task-unlink', { bubbles: true, composed: true }));
   }
 
   _onDelete(e) {
@@ -188,7 +201,7 @@ export class CronoTaskCard extends LitElement {
     const accCount = this.task.accumulated_count || 0;
 
     return html`
-      <div class="card" @click=${this._onClick}>
+      <div class="card ${this.paused || this.waitingFor ? 'held' : ''}" @click=${this._onClick}>
         <div class="left-section">
           <button
             class="crono-btn crono-btn-icon"
@@ -204,6 +217,7 @@ export class CronoTaskCard extends LitElement {
           <div class="info">
             <div class="title-row">
               <div class="title">${this.task.title}</div>
+              ${this.paused ? html`<span class="mode-badge">Paused</span>` : ''}
               ${accCount > 0 ? html`
                 <span class="accumulated-badge" title="${accCount} missed instances accumulated">
                   ⚡ x${accCount + 1}
@@ -225,7 +239,11 @@ export class CronoTaskCard extends LitElement {
           </div>
         </div>
         <div class="actions">
-          <crono-alert-badge .level=${this.task._alert_level || 'none'}></crono-alert-badge>
+          ${this.waitingFor ? html`
+            <span class="meta">Waiting for ${this.waitingFor} (paused)</span>
+            <button type="button" class="crono-btn crono-btn-secondary crono-btn-sm" @click=${this._onUnlink}>Unlink</button>
+          ` : ''}
+          <crono-alert-badge .level=${this.paused || this.waitingFor ? 'none' : this.task._alert_level || 'none'}></crono-alert-badge>
           <button
             type="button"
             class="crono-btn crono-btn-icon"

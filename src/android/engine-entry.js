@@ -6,6 +6,7 @@
 import { computeSchedule } from '../engine/scheduler.js';
 import { describeNow, diffPlans, suggestMeal, breakMinutesTaken } from '../engine/live-day.js';
 import * as actions from '../state/live-actions.js';
+import { pauseState, pausedRepeats, pausedSessions } from '../engine/pause.js';
 import { generateULID } from '../utils/ulid.js';
 import { checkMissedOccurrences, formatDateISO, getDayName, getDayOfWeekIndex, parseHHMMToMins } from '../utils/date-utils.js';
 import { DEFAULT_SETTINGS, DEFAULT_MEAL_SLOTS, buildTask, editTask } from '../data/idb-adapter.js';
@@ -28,6 +29,8 @@ function plan(data, now, previousBlocks) {
 
 const liveState = (data, blocks) => ({
   tasks: data.tasks,
+  tags: data.tags,
+  dependencies: data.dependencies,
   sessions: data.work_sessions,
   events: data.day_events,
   occurrences: data.occurrences,
@@ -121,10 +124,12 @@ function actionFor(name, args, data, blocks, view, now) {
     case 'closeDay': return actions.closeDay(state, now);
     case 'lookGood': return actions.acknowledgeMorning(state, now);
     case 'moveDeadline': return actions.moveDeadline(state, args.task_id, now);
+    case 'unlink': return actions.unlinkDependency(state, args.task_id, args.depends_on_id);
 
     case 'addTask': {
       const task = buildTask({ title: args.title, priority: 0, duration_hours: args.minutes ? args.minutes / 60 : null, tag_ids: args.tag_id ? [args.tag_id] : [] }, generateULID(), now);
-      return { label: 'Added', ops: [taskOp(task)], repack: false };
+      const paused = pauseState(data.tags, [task], [], now).tasks.has(task.id);
+      return { label: paused ? 'Added. It is paused with its tag' : 'Added', ops: [taskOp(task)], repack: false };
     }
     case 'saveTask': {
       const task = findTask(data, args.id);
@@ -265,6 +270,7 @@ function screens(data, schedule, now) {
     };
   }
 
+  const pause = pauseState(data.tags, data.tasks, data.dependencies, now);
   const question = now_.question && findTask(data, now_.question.task_id);
   const late = (schedule.alerts || [])
     .filter(a => a.level === 'red')
@@ -299,9 +305,12 @@ function screens(data, schedule, now) {
       deadline: t.deadline || '',
       tag_ids: t.tag_ids || [],
       recurring: Boolean(t.recurrence),
-      locked: Boolean(t.manual_schedule)
+      locked: Boolean(t.manual_schedule),
+      paused: pause.tasks.has(t.id),
+      waiting_id: pause.waiting.get(t.id) || '',
+      waiting_for: findTask(data, pause.waiting.get(t.id))?.title || ''
     })),
-    tags: data.tags.filter(t => !t.archived).map(t => ({ id: t.id, name: t.name, color: t.color || '' }))
+    tags: data.tags.filter(t => !t.archived).map(t => ({ id: t.id, name: t.name, color: t.color || '', paused: pause.tags.has(t.id) }))
   };
 }
 
@@ -315,6 +324,16 @@ function run(json) {
   for (const name of COLLECTIONS) data[name] = records[name] || [];
 
   const ops = [];
+
+  // What a pause covers, perhaps one made on another device: its repeats are not
+  // missed, and work on it ends
+  const { held } = pauseState(data.tags, data.tasks, data.dependencies, now);
+  const settled = [
+    ...pausedRepeats(data.tasks, data.tags, data.occurrences, now).map(r => ({ collection: 'occurrences', id: r.id, after: r })),
+    ...pausedSessions(data.work_sessions, held, now).map(s => ({ collection: 'work_sessions', id: s.id, after: s }))
+  ];
+  apply(data, settled);
+  ops.push(...settled);
 
   // Repeats that went by unanswered, as the web app counts them when it opens
   const handled = new Set(data.occurrences.map(o => o.id));

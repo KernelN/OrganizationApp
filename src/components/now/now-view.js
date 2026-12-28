@@ -4,6 +4,7 @@ import { appState, AppStateController } from '../../state/app-state.js';
 import { describeNow, suggestMeal, breakMinutesTaken } from '../../engine/live-day.js';
 import * as actions from '../../state/live-actions.js';
 import { formatDateISO, formatHHMM, formatDuration, parseHHMMToMins, getDayName, getDayOfWeekIndex } from '../../utils/date-utils.js';
+import { pauseState } from '../../engine/pause.js';
 
 const LENGTHS = [15, 30, 60, 120];
 
@@ -441,7 +442,8 @@ export class CronoNowView extends LitElement {
   }
 
   _renderQuickAdd() {
-    const inbox = appState.tasks.filter(t => t.status === 'active' && !t.duration_hours);
+    const { held } = pauseState(appState.tags, appState.tasks, appState.dependencies, new Date());
+    const inbox = appState.tasks.filter(t => t.status === 'active' && !t.duration_hours && !held.has(t.id));
     return html`
       <form class="panel" @submit=${this._quickAdd}>
         <h3>Add something</h3>

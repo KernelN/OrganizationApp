@@ -12,6 +12,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -25,8 +26,11 @@ fun TasksScreen(view: View, busy: Boolean, onEdit: (String) -> Unit) {
     val context = LocalContext.current
     var tag by remember { mutableStateOf<String?>(null) }
     val shown = view.tasks.filter { tag == null || tag in it.tagIds }
-    val inbox = shown.filter { it.minutes == 0 && !it.recurring }
-    val planned = (shown - inbox.toSet()).sortedWith(
+    // Paused and waiting tasks go to the bottom
+    val held = shown.filter { it.held }
+    val open = shown - held.toSet()
+    val inbox = open.filter { it.minutes == 0 && !it.recurring }
+    val planned = (open - inbox.toSet()).sortedWith(
         compareByDescending<Task> { it.priority }.thenBy { it.deadline.ifEmpty { "9999" } }.thenBy { it.title.lowercase() }
     )
     fun press(action: String, args: JSONObject) = Day.press(context, action, args)
@@ -36,6 +40,7 @@ fun TasksScreen(view: View, busy: Boolean, onEdit: (String) -> Unit) {
         Column(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceContainer)
                 .clickable { onEdit(task.id) }.padding(end = 12.dp, top = 4.dp, bottom = 4.dp)
+                .alpha(if (task.held) 0.55f else 1f)
         ) {
             androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically) {
                 RadioButton(selected = false, enabled = !busy, onClick = { press("completeTask", JSONObject().put("id", task.id)) },
@@ -43,6 +48,7 @@ fun TasksScreen(view: View, busy: Boolean, onEdit: (String) -> Unit) {
                 Column(Modifier.weight(1f)) {
                     Text(task.title)
                     val details = listOfNotNull(
+                        if (task.paused) "Paused" else null,
                         if (task.minutes > 0) duration(task.minutes) else null,
                         if (task.recurring) "Repeats" else null,
                         if (task.locked) "Fixed time" else null,
@@ -50,7 +56,11 @@ fun TasksScreen(view: View, busy: Boolean, onEdit: (String) -> Unit) {
                     ) + view.tags.filter { it.id in task.tagIds }.map { it.name }
                     if (details.isNotEmpty()) Text(details.joinToString(" · "), color = Muted, style = MaterialTheme.typography.bodySmall)
                 }
-                ColorStrip(task.color)
+                ColorStrip(if (task.held) "" else task.color)
+            }
+            if (task.waitingId.isNotEmpty()) androidx.compose.foundation.layout.Row(Modifier.padding(start = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Waiting for ${task.waitingFor} (paused)", Modifier.weight(1f), color = Muted, style = MaterialTheme.typography.bodySmall)
+                TextButton(enabled = !busy, onClick = { press("unlink", JSONObject().put("task_id", task.id).put("depends_on_id", task.waitingId)) }) { Text("Unlink") }
             }
             extra()
         }
@@ -83,6 +93,8 @@ fun TasksScreen(view: View, busy: Boolean, onEdit: (String) -> Unit) {
         }
         if (planned.isNotEmpty()) item { Text("Tasks (${planned.size})", style = MaterialTheme.typography.titleMedium) }
         items(planned, key = { it.id }) { Row(it) }
+        if (held.isNotEmpty()) item { Text("On hold (${held.size})", style = MaterialTheme.typography.titleMedium, color = Muted) }
+        items(held, key = { it.id }) { Row(it) }
         if (shown.isEmpty()) item { Text("Nothing to do here.", color = Muted) }
     }
 }

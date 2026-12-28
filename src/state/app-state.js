@@ -6,6 +6,7 @@ import { applyAccentColor } from '../utils/color-utils.js';
 import { checkMissedOccurrences, formatDateISO } from '../utils/date-utils.js';
 import { activeEvent, diffPlans } from '../engine/live-day.js';
 import { adoptPlannedBlock } from './live-actions.js';
+import { pauseState, pausedRepeats, pausedSessions } from '../engine/pause.js';
 import { playChime } from '../utils/chime.js';
 import { cloud } from './cloud.js';
 import { AndroidAdapter, insideAndroid } from '../data/android-adapter.js';
@@ -61,7 +62,10 @@ class AppState {
       if (!this.embedded) await cloud.init({ dal: this.dal, reload: () => this.reload() });
 
       // 1b. Check missed occurrences for recurring tasks
-      if (!this.embedded) await this._catchUpRoutines();
+      if (!this.embedded) {
+        await this._settlePauses();
+        await this._catchUpRoutines();
+      }
 
       // 2. Initialize Vercel sync config
       if (this.settings.vercel_sync) {
@@ -125,6 +129,7 @@ class AppState {
     this.dependencies = await this.dal.getDependencies();
     this.timeLogs = await this.dal.getTimeLogs();
     await this._loadLiveRecords();
+    await this._settlePauses();
     await this._catchUpRoutines();
     this._activeEventId = activeEvent(this.events, Date.now())?.id || null;
     await this.triggerRecompute();
@@ -194,6 +199,8 @@ class AppState {
   liveState() {
     return {
       tasks: this.tasks,
+      tags: this.tags,
+      dependencies: this.dependencies,
       sessions: this.sessions,
       events: this.events,
       occurrences: this.occurrences,
@@ -213,7 +220,7 @@ class AppState {
       const before = this.schedule.blocks || [];
       const ops = await this._write(result.ops);
       this.lastChange = { label: result.label, ops, moved: [] };
-      if (ops.some(op => op.collection === 'tasks' && op.after.status === 'completed')) {
+      if (ops.some(op => op.collection === 'tasks' && op.after?.status === 'completed')) {
         await this.dal.pruneHistory();
         this.tasks = await this.dal.getTasks();
       }
@@ -237,6 +244,8 @@ class AppState {
       else await this.dal.removeRecord(op.store, op.id);
     }
     this.tasks = await this.dal.getTasks();
+    this.tags = await this.dal.getTags();
+    this.dependencies = await this.dal.getDependencies();
     await this._loadLiveRecords();
     this._activeEventId = activeEvent(this.events, Date.now())?.id || null;
     await this.triggerRecompute({ repack: true, adopt: false });
@@ -269,6 +278,8 @@ class AppState {
   async _write(ops) {
     const lists = {
       tasks: 'tasks',
+      tags: 'tags',
+      dependencies: 'dependencies',
       work_sessions: 'sessions',
       day_events: 'events',
       occurrences: 'occurrences'
@@ -278,9 +289,14 @@ class AppState {
       const list = this[lists[op.collection]];
       const index = list.findIndex(r => r.id === op.id);
       const before = index === -1 ? null : list[index];
-      await this.dal.saveRecord(op.collection, op.after);
-      if (index === -1) list.push(op.after);
-      else list[index] = op.after;
+      if (!op.after) {
+        await this.dal.removeRecord(op.collection, op.id);
+        if (index !== -1) list.splice(index, 1);
+      } else {
+        await this.dal.saveRecord(op.collection, op.after);
+        if (index === -1) list.push(op.after);
+        else list[index] = op.after;
+      }
       applied.push({ ...op, store: op.collection, before });
     }
     return applied;
@@ -311,6 +327,19 @@ class AppState {
         after: { ...s, end: s.planned_end < now ? s.planned_end : now, status }
       }));
     await this._write(ops);
+  }
+
+  /**
+   * Records what pauses owe: skipped repeats, and an end to work on held tasks.
+   * Runs before missed repeats are counted and before anything that changes what a pause covers.
+   */
+  async _settlePauses() {
+    const now = new Date().toISOString();
+    const { held } = pauseState(this.tags, this.tasks, this.dependencies, now);
+    await this._write([
+      ...pausedRepeats(this.tasks, this.tags, this.occurrences, now).map(r => ({ collection: 'occurrences', id: r.id, after: r })),
+      ...pausedSessions(this.sessions, held, now).map(s => ({ collection: 'work_sessions', id: s.id, after: s }))
+    ]);
   }
 
   async _loadLiveRecords() {
@@ -434,6 +463,7 @@ class AppState {
 
   async updateTask(id, updates) {
     try {
+      await this._settlePauses();
       const updated = await this.dal.updateTask(id, updates);
       const idx = this.tasks.findIndex(t => t.id === id);
       if (idx !== -1) this.tasks[idx] = updated;
@@ -467,6 +497,7 @@ class AppState {
 
   async completeTask(id) {
     try {
+      await this._settlePauses();
       const completed = await this.dal.completeTask(id);
       await this._closeSessions(id, 'confirmed');
       const idx = this.tasks.findIndex(t => t.id === id);
@@ -511,6 +542,7 @@ class AppState {
 
   async updateTag(id, updates) {
     try {
+      await this._settlePauses();
       const updated = await this.dal.updateTag(id, updates);
       const idx = this.tags.findIndex(t => t.id === id);
       if (idx !== -1) this.tags[idx] = updated;
@@ -527,6 +559,7 @@ class AppState {
 
   async deleteTag(id, options = {}) {
     try {
+      await this._settlePauses();
       await this.dal.deleteTag(id, options);
       this.tags = await this.dal.getTags();
       this.tasks = await this.dal.getTasks();
@@ -542,6 +575,7 @@ class AppState {
 
   async archiveTag(id, options = {}) {
     try {
+      await this._settlePauses();
       await this.dal.archiveTag(id, options);
       this.tags = await this.dal.getTags();
       this.tasks = await this.dal.getTasks();
@@ -557,6 +591,7 @@ class AppState {
 
   async unarchiveTag(id, options = {}) {
     try {
+      await this._settlePauses();
       await this.dal.unarchiveTag(id, options);
       this.tags = await this.dal.getTags();
       this.triggerRecompute();

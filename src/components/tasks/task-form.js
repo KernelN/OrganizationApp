@@ -7,6 +7,7 @@ import { addHours, formatHHMM, toLocalInput } from '../../utils/date-utils.js';
 import '../shared/color-picker.js';
 import '../shared/time-picker-24h.js';
 import '../shared/datetime-picker.js';
+import { pauseState } from '../../engine/pause.js';
 
 const DAYS_MAP = [
   { idx: 0, label: 'Mon' },
@@ -944,6 +945,9 @@ export class CronoTaskForm extends LitElement {
 
         <div class="form-group">
           <label>Tags & Subtags</label>
+          ${this.formData.tag_ids.some(id => pauseState(this.tags || [], [], [], new Date()).tags.has(id))
+            ? html`<p role="status">This task will be paused with its tag.</p>`
+            : ''}
           <div class="tag-hierarchy-tree">
             ${(() => {
               const activeTags = (this.tags || []).filter(t => !t.archived);

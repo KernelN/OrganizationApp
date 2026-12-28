@@ -5,6 +5,7 @@
  */
 import { detectCycleFromDependencies } from '../engine/dependency-resolver.js';
 import { deriveRoutine } from '../engine/routine-state.js';
+import { pauseState, pausedRepeats, pausedSessions } from '../engine/pause.js';
 
 const order = (...keys) => (a, b) => {
   for (const key of keys) {
@@ -53,9 +54,19 @@ export function reconcile({ tasks = [], dependencies = [], tags = [], work_sessi
     }
   }
 
+  // A pause made elsewhere: the repeats it covers were not missed, and work on it ends
+  const skipped = pausedRepeats(tasks, tags, occurrences, now);
+  for (const row of skipped) changes.push({ collection: 'occurrences', id: row.id, data: row });
+  const { held } = pauseState(tags, tasks, dependencies, now);
+  const repaired = new Set(changes.filter(c => c.collection === 'work_sessions').map(c => c.id));
+  for (const session of pausedSessions(work_sessions, held, now)) {
+    if (!repaired.has(session.id)) changes.push({ collection: 'work_sessions', id: session.id, data: session });
+  }
+
+  const answered = [...occurrences, ...skipped];
   for (const task of tasks) {
     if (task.status !== 'active' || !task.recurrence?.base) continue;
-    const derived = deriveRoutine(task, occurrences, now);
+    const derived = deriveRoutine(task, answered, now);
     if (JSON.stringify(derived) !== JSON.stringify(task)) changes.push({ collection: 'tasks', id: task.id, data: derived });
   }
 

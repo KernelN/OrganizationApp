@@ -4,6 +4,7 @@ import { expandManualWindows, generateAutoWindows, subtractTimeWindows } from '.
 import { takeFirstN, findFirstContiguousBlock, markSlotsOccupied } from './slot-allocator.js';
 import { processRecurrence } from './recurrence-engine.js';
 import { planReserves, creditedMs, runningSession, lightDay } from './live-day.js';
+import { pauseState } from './pause.js';
 
 /**
  * Merges a sorted array of allocated slots into contiguous time ranges.
@@ -108,7 +109,12 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
   return shortfall(repacked) < shortfall(plan) ? repacked : plan;
 }
 
-function buildSchedule(tasks, tags, dependencies, settings, now, ulidGen, live) {
+function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, live) {
+  // Paused tasks, and those waiting for one, are not planned; paused tags get no windows
+  const pause = pauseState(allTags, allTasks, dependencies, now);
+  const tasks = pause.held.size ? allTasks.filter(t => !pause.held.has(t.id)) : allTasks;
+  const tags = pause.tags.size ? allTags.filter(t => !pause.tags.has(t.id)) : allTags;
+
   const nowObj = new Date(now);
   const nowMs = nowObj.getTime();
 
@@ -221,12 +227,13 @@ function buildSchedule(tasks, tags, dependencies, settings, now, ulidGen, live) 
 
   // 1c. The running session, meals and breaks
   const todayStr = formatDateISO(nowObj);
-  const sessions = live.sessions || [];
+  // A session still open on a held task no longer takes up the present
+  const sessions = (live.sessions || []).filter(s => s.end || !pause.held.has(s.task_id));
   const running = runningSession(sessions, nowMs);
   const reserves = planReserves({
     nowMs,
     horizonMs,
-    live,
+    live: { ...live, sessions },
     workWindows: settings.work_windows || {},
     busy: scheduledBlocks.map(b => ({ startMs: new Date(b.start).getTime(), endMs: new Date(b.end).getTime() }))
   });

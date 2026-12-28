@@ -31,8 +31,12 @@ data class Late(val taskId: String, val title: String, val recurring: Boolean)
 data class Meal(val id: String, val name: String, val icon: String, val minutes: Int, val suggested: Boolean)
 data class Task(
     val id: String, val title: String, val color: String, val minutes: Int, val priority: Int,
-    val deadline: String, val tagIds: List<String>, val recurring: Boolean, val locked: Boolean
-)
+    val deadline: String, val tagIds: List<String>, val recurring: Boolean, val locked: Boolean,
+    /** On hold with a paused tag, or waiting for the task named here, which is */
+    val paused: Boolean, val waitingId: String, val waitingFor: String
+) {
+    val held get() = paused || waitingId.isNotEmpty()
+}
 data class Tag(val id: String, val name: String, val color: String)
 
 data class View(
@@ -80,7 +84,8 @@ fun viewOf(record: Record?): View {
             val tagIds = t.getJSONArray("tag_ids")
             Task(
                 t.getString("id"), t.getString("title"), t.getString("color"), t.getInt("minutes"), t.getInt("priority"),
-                t.getString("deadline"), (0 until tagIds.length()).map { tagIds.getString(it) }, t.getBoolean("recurring"), t.getBoolean("locked")
+                t.getString("deadline"), (0 until tagIds.length()).map { tagIds.getString(it) }, t.getBoolean("recurring"), t.getBoolean("locked"),
+                t.optBoolean("paused"), t.optString("waiting_id"), t.optString("waiting_for")
             )
         },
         tags = data.getJSONArray("tags").map { Tag(it.getString("id"), it.getString("name"), it.getString("color")) }

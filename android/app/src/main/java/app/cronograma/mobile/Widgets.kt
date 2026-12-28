@@ -264,7 +264,7 @@ private fun todoTasks(view: View, list: String): List<Task> {
             view.tasks.filter { it.id in planned || (it.deadline.isNotEmpty() && !local(it.deadline).toLocalDate().isAfter(today)) }
         }
     }
-    return tasks.sortedWith(compareByDescending<Task> { it.priority }.thenBy { it.deadline.ifEmpty { "9999" } }.thenBy { it.title.lowercase() })
+    return tasks.filterNot { it.held }.sortedWith(compareByDescending<Task> { it.priority }.thenBy { it.deadline.ifEmpty { "9999" } }.thenBy { it.title.lowercase() })
 }
 
 class TodoWidget : GlanceAppWidget() {

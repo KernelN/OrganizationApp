@@ -7,6 +7,10 @@ import './tag-form.js';
 import './tag-archive-dialog.js';
 import './tag-unarchive-dialog.js';
 import './tag-delete-dialog.js';
+import './tag-pause-dialog.js';
+import '../shared/change-bar.js';
+import { resumeTag } from '../../state/live-actions.js';
+import { pauseState, isOwnPaused } from '../../engine/pause.js';
 import '../shared/drawer-panel.js';
 
 /**
@@ -160,6 +164,10 @@ export class CronoTagListView extends LitElement {
         .tag-left { flex-wrap: wrap; }
         .tag-name { flex: 1 1 calc(100% - 32px); }
       }
+      .tag-item.paused .tag-left {
+        opacity: 0.55;
+        filter: grayscale(1);
+      }
       .empty-state {
         text-align: center;
         padding: var(--space-2xl);
@@ -178,7 +186,8 @@ export class CronoTagListView extends LitElement {
     unarchiveDialogOpen: { type: Boolean },
     unarchivingTag: { type: Object },
     deleteDialogOpen: { type: Boolean },
-    deletingTag: { type: Object }
+    deletingTag: { type: Object },
+    pausingTag: { type: Object }
   };
 
   constructor() {
@@ -195,6 +204,7 @@ export class CronoTagListView extends LitElement {
     this.unarchivingTag = null;
     this.deleteDialogOpen = false;
     this.deletingTag = null;
+    this.pausingTag = null;
   }
 
   _openCreate(parentId = null) {
@@ -236,6 +246,25 @@ export class CronoTagListView extends LitElement {
     }
   }
 
+  _onPauseClick(e, tag) {
+    e.stopPropagation();
+    this.pausingTag = tag;
+  }
+
+  _onResumeClick(e, tag) {
+    e.stopPropagation();
+    appState.perform(resumeTag(appState.liveState(), tag.id, new Date().toISOString()));
+  }
+
+  /** "Paused", with when it comes back; tapping it on the tag that was paused changes the date. */
+  _renderPaused(tag, cover) {
+    if (!cover) return '';
+    const back = cover.until ? ` · back ${new Date(cover.until).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}` : '';
+    return cover.by === tag.id
+      ? html`<button type="button" class="crono-btn crono-btn-secondary crono-btn-sm" title="Change the resume date" @click=${e => this._onPauseClick(e, tag)}>Paused${back}</button>`
+      : html`<span class="level-badge">Paused${back}</span>`;
+  }
+
   _onDeleteTagClick(e, tag) {
     e.stopPropagation();
     this.deletingTag = tag;
@@ -264,6 +293,8 @@ export class CronoTagListView extends LitElement {
   }
 
   _renderActiveTagBranch(tag, activeTags, allTags) {
+    const cover = pauseState(allTags, [], [], new Date()).tags.get(tag.id);
+    const ownPause = isOwnPaused(tag, new Date());
     const depth = getTagDepth(tag.id, allTags);
     const children = activeTags.filter(t => t.parent_tag_id === tag.id);
     const tagTasks = (appState.tasks || []).filter(t => Array.isArray(t.tag_ids) && t.tag_ids.includes(tag.id) && t.status === 'active');
@@ -271,7 +302,7 @@ export class CronoTagListView extends LitElement {
 
     return html`
       <div class="tag-node">
-        <div class="tag-item" @click=${() => this._openEdit(tag)}>
+        <div class="tag-item ${cover ? 'paused' : ''}" @click=${() => this._openEdit(tag)}>
           <div class="tag-left">
             <div class="color-dot" style="background-color: ${tag.color}"></div>
             <span class="tag-name">${tag.name}</span>
@@ -283,6 +314,16 @@ export class CronoTagListView extends LitElement {
           </div>
 
           <div class="tag-actions">
+            ${this._renderPaused(tag, cover)}
+            <button
+              type="button"
+              class="crono-btn crono-btn-icon"
+              title=${ownPause ? 'Resume Tag' : 'Pause Tag'}
+              aria-label="${ownPause ? 'Resume' : 'Pause'} ${tag.name}"
+              @click=${e => (ownPause ? this._onResumeClick(e, tag) : this._onPauseClick(e, tag))}
+            >
+              ${ownPause ? '▶' : '⏸'}
+            </button>
             ${depth < 4
               ? html`
                   <button
@@ -414,6 +455,8 @@ export class CronoTagListView extends LitElement {
           : ''}
       </div>
 
+      <crono-change-bar></crono-change-bar>
+
       <div class="tag-tree">
         ${this.activeTab === 'active'
           ? activeRoots.length === 0
@@ -447,6 +490,11 @@ export class CronoTagListView extends LitElement {
           @crono-form-saved=${() => (this.drawerOpen = false)}
         ></crono-tag-form>
       </crono-drawer-panel>
+
+      <crono-tag-pause-dialog
+        .tag=${this.pausingTag}
+        @crono-pause-close=${() => (this.pausingTag = null)}
+      ></crono-tag-pause-dialog>
 
       <!-- Archive Dialog -->
       <crono-tag-archive-dialog

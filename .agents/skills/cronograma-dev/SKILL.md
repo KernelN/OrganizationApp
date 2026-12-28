@@ -304,6 +304,13 @@ The user picks ONE accent hex color. `src/utils/color-utils.js` decomposes it to
 - **Routine repeats** that are done, skipped or moved get an `occurrences` row (id from task + date) and are not planned or counted as missed.
 - **The Now screen never scolds:** no failure counts, no walls of red (see `CRONOGRAMA_V2_PLAN.md`).
 
+### Paused tags
+
+- Only the paused tag stores `paused_at` / `paused_until`. Ask `engine/pause.js` what that covers; never copy it to subtags or tasks.
+- Don't filter paused tasks out before calling `computeSchedule()`: it needs them to hold the tasks that depend on them.
+- Repeats inside a pause get `skipped` rows (`pausedRepeats`) before missed repeats are counted and before anything changes what a pause covers: web start-up, `appState` task and tag changes, live pause actions, the phone engine and sync reconciliation.
+- A new screen or widget that lists tasks must leave out, or grey out, `pauseState(...).held`.
+
 ### Cloud Sync (Supabase)
 
 - `src/data/cloud-sync.js` compares the local database with what was last synced and queues the differences in the `sync_state` store. **Feature code writes through the DAL as usual**; call `appState.debounceSync()` after a save so the edit time is noted at once.

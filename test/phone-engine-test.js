@@ -137,5 +137,17 @@ assert(out.alerts.wake === nextMidnight, 'It wakes just after midnight when toda
 out = act('addTask', { title: 'Tagged', tag_id: 'work' });
 assert(out.view.tasks.find(t => t.title === 'Tagged').tag_ids[0] === 'work', 'A task added from a tag list gets that tag');
 
+// A tag paused on the Tags screen, or on another device
+records.tags = [{ id: 'work', name: 'Work', color: '#000000', paused_at: new Date(clock).toISOString(), paused_until: null }];
+const tagged = records.tasks.find(t => t.title === 'Tagged');
+records.tasks.push({ ...tagged, id: 'after', title: 'After', tag_ids: [] });
+(records.dependencies ||= []).push({ id: 'link', task_id: 'after', depends_on_id: tagged.id, type: 'hard' });
+out = act();
+const view = title => out.view.tasks.find(t => t.title === title);
+assert(view('Tagged').paused && view('After').waiting_for === 'Tagged', 'The list says what is paused and what waits for it');
+assert(!out.view.days.some(d => d.items.some(i => i.task_id === tagged.id || i.task_id === 'after')), 'Neither is in the plan');
+out = act('unlink', { task_id: 'after', depends_on_id: tagged.id });
+assert(!view('After').waiting_id && out.change.undo.some(u => u.id === 'link' && u.data), 'Unlink frees it and can be undone');
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 process.exit(failed ? 1 : 0);

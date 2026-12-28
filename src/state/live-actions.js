@@ -10,6 +10,7 @@ import { advanceRecurrenceOccurrence, occurrenceId, formatDateISO, parseHHMMToMi
 import { runningSession, activeEvent, lightDay, creditedMs } from '../engine/live-day.js';
 import { generateULID } from '../utils/ulid.js';
 import { catchupId } from '../engine/routine-state.js';
+import { pauseState, pausedRepeats, pausedSessions, subtree, pauseImpact, isOwnPaused } from '../engine/pause.js';
 
 const MINUTE = 60000;
 const ms = value => new Date(value).getTime();
@@ -99,6 +100,8 @@ export function adoptPlannedBlock(state, now) {
   if (seen) return null;
   const task = state.tasks.find(t => t.id === block.task_id);
   if (!task || task.status !== 'active') return null;
+  // A saved plan may still hold a task paused since
+  if (pauseState(state.tags, state.tasks, state.dependencies, now).held.has(task.id)) return null;
   const session = { ...newSession(block, block.start, block.end), id: `plan:${block.item_key}:${iso(block.start)}` };
   return { label: 'Started', ops: [sessionOp(session)], repack: false };
 }
@@ -307,6 +310,64 @@ export function closeDay(state, now) {
 export function acknowledgeMorning(state, now) {
   const event = { id: generateULID(), type: 'morning_ack', date: formatDateISO(now), start: iso(now), end: iso(now) };
   return { label: 'Looks good', ops: [eventOp(event)], repack: false };
+}
+
+const rowOp = (collection, after, id = after.id) => ({ collection, id, after });
+
+/** Skipped rows owed by pauses so far. Written before anything that changes what they cover. */
+const owedRows = (state, now) => pausedRepeats(state.tasks, state.tags, state.occurrences, now).map(r => rowOp('occurrences', r));
+
+/**
+ * Pauses a tag and everything under it, or changes when it comes back.
+ * @param {Object} [options]
+ * @param {string|null} [options.until] - When it resumes by itself
+ * @param {Object} [options.choices] - By task id, 'remove' to untag a task from
+ *   another main tag instead of pausing it (the default)
+ */
+export function pauseTag(state, tagId, { until = null, choices = {} } = {}, now) {
+  const tag = state.tags.find(t => t.id === tagId);
+  if (!tag) return null;
+  const covered = subtree(tagId, state.tags);
+  const paused = {
+    ...tag,
+    paused_at: isOwnPaused(tag, now) ? tag.paused_at : iso(now),
+    paused_until: until ? iso(until) : null,
+    updated_at: iso(now)
+  };
+  const untagged = pauseImpact(tagId, state.tags, state.tasks, now)
+    .filter(t => choices[t.id] === 'remove')
+    .map(t => ({ ...t, tag_ids: t.tag_ids.filter(id => !covered.has(id)), updated_at: iso(now) }));
+
+  const tags = state.tags.map(t => t.id === tagId ? paused : t);
+  const tasks = state.tasks.map(t => untagged.find(u => u.id === t.id) || t);
+  const { held } = pauseState(tags, tasks, state.dependencies, now);
+  return {
+    label: `${tag.name} paused`,
+    ops: [
+      ...owedRows(state, now),
+      rowOp('tags', paused),
+      ...untagged.map(t => rowOp('tasks', t)),
+      ...pausedSessions(state.sessions, held, now).map(s => rowOp('work_sessions', s))
+    ],
+    repack: true
+  };
+}
+
+export function resumeTag(state, tagId, now) {
+  const tag = state.tags.find(t => t.id === tagId);
+  if (!tag?.paused_at) return null;
+  return {
+    label: `${tag.name} resumed`,
+    ops: [...owedRows(state, now), rowOp('tags', { ...tag, paused_at: null, paused_until: null, updated_at: iso(now) })],
+    repack: true
+  };
+}
+
+/** Removes the one dependency that keeps a task waiting for a paused one. */
+export function unlinkDependency(state, taskId, prereqId) {
+  const links = state.dependencies.filter(d => d.task_id === taskId && d.depends_on_id === prereqId && d.type === 'hard');
+  if (!links.length) return null;
+  return { label: 'Unlinked', ops: links.map(d => rowOp('dependencies', null, d.id)), repack: true };
 }
 
 /** Moves a deadline one day later. */
