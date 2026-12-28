@@ -280,6 +280,17 @@ console.log('--- Testing the live day ---');
     return startM < 14 * 60 && endM > 12 * 60;
   });
   assert(monBreaks.length === 2 && !inGap, 'Split work windows keep breaks outside the non-working gap');
+
+  // 5. "Not doing this" on a future day moves a one-off task past that day, not just past today
+  const w5 = world([task('A', { duration_hours: 1 })]);
+  const tueBlock = { task_id: 'A', item_key: 'A', start: new Date(2026, 7, 11, 9, 0).toISOString(), end: new Date(2026, 7, 11, 10, 0).toISOString() };
+  w5.apply(actions.notToday(w5, { block: tueBlock }, at('09:00')));
+  assert(new Date(w5.tasks[0].not_before).getDate() === 12, '"Not doing this" on tomorrow moves a one-off task to the day after');
+
+  // 6. Extending an already-ended event adds minutes from now, not from the old end
+  const oldBreak = { id: 'ev1', type: 'break', date: '2026-08-10', start: at('09:00'), end: at('09:15'), title: 'Break' };
+  const ext = actions.adjustEvent(world([]), oldBreak, 15, at('09:40'));
+  assert(hhmm(ext.ops[0].after.end) === '09:55', 'Extending an ended timer by 15m sets end to now + 15m');
 }
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);

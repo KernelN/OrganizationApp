@@ -129,7 +129,12 @@ function actionFor(name, args, data, blocks, view, now) {
     case 'saveTask': {
       const task = findTask(data, args.id);
       if (!task) return null;
-      const changes = { title: args.title, priority: args.priority, duration_hours: args.minutes ? args.minutes / 60 : null, deadline: args.deadline || null };
+      const duration = args.minutes ? args.minutes / 60 : (task.recurrence || task.manual_schedule ? task.duration_hours : null);
+      const changes = { title: args.title, priority: args.priority, duration_hours: duration, deadline: args.deadline || null };
+      if (task.manual_schedule?.start && duration) {
+        const end = new Date(ms(task.manual_schedule.start) + duration * 3600000).toISOString();
+        changes.manual_schedule = { ...task.manual_schedule, end };
+      }
       return { label: 'Saved', ops: [taskOp(editTask(task, changes, now))], repack: false };
     }
     case 'completeTask': {
@@ -139,7 +144,9 @@ function actionFor(name, args, data, blocks, view, now) {
         : task.accumulated_count > 0 ? `${task.id}:catchup:1`
           : `${task.id}:occ:${task.recurrence.next_occurrence || now}`;
       const done = actions.finishItem(state, { block: { task_id: task.id, item_key: key } }, now);
-      return { ...done, ops: [...closeSessions(data, task.id, 'confirmed', now), ...done.ops] };
+      const closed = closeSessions(data, task.id, 'confirmed', now)
+        .filter(op => !task.recurrence || data.work_sessions.find(s => s.id === op.id)?.item_key === key);
+      return { ...done, ops: [...closed, ...done.ops] };
     }
     case 'deleteTask': {
       const remove = (collection, list) => list.map(r => ({ collection, id: r.id, after: null }));
@@ -170,7 +177,11 @@ function nextWake(data, schedule, now) {
     ...data.work_sessions.filter(s => !s.end && s.status !== 'skipped').map(s => s.planned_end),
     ...data.day_events.filter(e => e.type === 'meal' || e.type === 'break' || e.type === 'exception').map(e => e.end)
   ].map(ms).filter(t => t > nowMs);
-  return times.length ? new Date(Math.min(...times)).toISOString() : null;
+  // Refresh widgets at the start of the next local day so Morning view and Today lists roll over offline
+  const nextDay = new Date(now);
+  nextDay.setHours(24, 1, 0, 0);
+  times.push(nextDay.getTime());
+  return new Date(Math.min(...times)).toISOString();
 }
 
 /**

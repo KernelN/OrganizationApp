@@ -51,7 +51,7 @@ object Day {
 
     /** Undoes the last change, whether it was made on a screen or, maybe long ago, on a widget. */
     suspend fun undoNow(context: Context) {
-        val inMemory = change.value?.undo
+        val inMemory = change.value?.undo?.takeIf { it.length() > 0 }
         change.value = null
         val undone = withContext(Dispatchers.IO) {
             val store = Store.get(context)

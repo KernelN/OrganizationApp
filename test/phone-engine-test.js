@@ -122,6 +122,18 @@ assert(out.alerts.notice?.type === 'timer' && !out.alerts.timer, 'The end of a b
 out = act('extendEvent', { event_id: out.alerts.notice.event_id, minutes: 15 });
 assert(out.alerts.timer && out.view.now.current?.kind === 'break', '15 more minutes goes back to the break');
 
+// Extending a break that ended more than 15 minutes ago still gives 15 minutes from now
+const lateBreakEnd = new Date(out.alerts.timer.end).getTime();
+const lateBreakId = out.alerts.timer.event_id;
+out = wakeAt(lateBreakEnd + 20 * 60000, { name: 'extendEvent', args: { event_id: lateBreakId, minutes: 15 } });
+assert(out.alerts.timer && new Date(out.alerts.timer.end).getTime() > clock, 'Late 15 more minutes still runs from now');
+
+// After today's work ends, the phone wakes just after midnight so offline widgets roll over
+clock = at(20, 0);
+out = act();
+const nextMidnight = new Date(2026, 0, 17, 0, 1).toISOString();
+assert(out.alerts.wake === nextMidnight, 'It wakes just after midnight when today is done');
+
 out = act('addTask', { title: 'Tagged', tag_id: 'work' });
 assert(out.view.tasks.find(t => t.title === 'Tagged').tag_ids[0] === 'work', 'A task added from a tag list gets that tag');
 

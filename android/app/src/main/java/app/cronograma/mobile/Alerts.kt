@@ -55,25 +55,27 @@ object Alerts {
     fun allowed(context: Context) = Build.VERSION.SDK_INT < 33 ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
-    /** What has come due and not been dealt with. Asked once per pass, before the engine runs. */
-    class Due(val wake: String?, val kickoff: Boolean)
+    /** What has come due and not been dealt with. Cleared once `apply` commits the pass. */
+    class Due(val wake: String?, val kickoff: Boolean, val wakeAt: Long, val kickoffAt: Long)
 
     fun due(context: Context): Due {
         val now = System.currentTimeMillis()
         val wake = prefs(context).getLong("wake_at", 0)
         val kickoff = prefs(context).getLong("kickoff_at", 0)
-        val edit = prefs(context).edit()
-        if (wake in 1..now) edit.remove("wake_at")
-        if (kickoff in 1..now) edit.remove("kickoff_at")
-        edit.apply()
         return Due(
             if (wake in 1..now && now - wake < STALE_MS) Instant.ofEpochMilli(wake).toString() else null,
-            kickoff in 1..now && now - kickoff < KICKOFF_STALE_MS
+            kickoff in 1..now && now - kickoff < KICKOFF_STALE_MS,
+            if (wake in 1..now) wake else 0,
+            if (kickoff in 1..now) kickoff else 0
         )
     }
 
     /** After every pass of the engine: set the next alarm and bring the notifications up to date. */
     fun apply(context: Context, output: JSONObject, due: Due, acted: Boolean) {
+        val edit = prefs(context).edit()
+        if (due.wakeAt > 0 && prefs(context).getLong("wake_at", 0) == due.wakeAt) edit.remove("wake_at")
+        if (due.kickoffAt > 0 && prefs(context).getLong("kickoff_at", 0) == due.kickoffAt) edit.remove("kickoff_at")
+        edit.apply()
         val alerts = output.getJSONObject("alerts")
         channels(context)
         schedule(context, "wake", if (alerts.isNull("wake")) null else Instant.parse(alerts.getString("wake")).toEpochMilli())

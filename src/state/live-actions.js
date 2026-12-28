@@ -170,9 +170,10 @@ export function notToday(state, { session, block }, now) {
   if (task && when) {
     ops.push(occurrenceOp(occurrenceId(task.id, task.recurrence, when), task.id, 'skipped', now));
   } else if (task) {
-    const tomorrow = new Date(now);
-    tomorrow.setHours(24, 0, 0, 0);
-    ops.push(taskOp(task, { not_before: iso(tomorrow) }, now));
+    // Move past whichever day the block was scheduled on (today or a future day)
+    const base = source.start && ms(source.start) > ms(now) ? new Date(source.start) : new Date(now);
+    base.setHours(24, 0, 0, 0);
+    ops.push(taskOp(task, { not_before: iso(base) }, now));
   }
   return { label: 'Not today', ops, repack: true };
 }
@@ -204,7 +205,11 @@ export function somethingCameUp(state, { minutes, title }, now) {
 
 /** Lengthens or shortens the running meal, break or interruption. Zero finishes it. */
 export function adjustEvent(state, event, minutes, now) {
-  const end = minutes === 0 ? ms(now) : Math.max(ms(now), ms(event.end) + minutes * MINUTE);
+  const end = minutes === 0
+    ? ms(now)
+    : minutes > 0
+      ? Math.max(ms(now), ms(event.end)) + minutes * MINUTE
+      : Math.max(ms(now), ms(event.end) + minutes * MINUTE);
   return { label: minutes === 0 ? 'Finished' : 'Time changed', ops: [eventOp({ ...event, end: iso(end) })], repack: true };
 }
 

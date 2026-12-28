@@ -46,7 +46,8 @@ fun TaskSheet(task: Task, onClose: () -> Unit, onFullEditor: () -> Unit) {
 
             Text("How long?", color = Muted)
             Actions {
-                for (option in (listOf(0, 15, 30, 60, 120) + task.minutes).distinct().sorted()) {
+                val base = if (task.recurring || task.locked) listOf(15, 30, 60, 120) else listOf(0, 15, 30, 60, 120)
+                for (option in (base + task.minutes).filter { it > 0 || (!task.recurring && !task.locked) }.distinct().sorted()) {
                     FilterChip(selected = minutes == option, onClick = { minutes = option }, label = { Text(if (option == 0) "Not sure" else duration(option)) })
                 }
             }

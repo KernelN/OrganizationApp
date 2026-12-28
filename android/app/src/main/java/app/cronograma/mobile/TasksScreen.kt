@@ -57,7 +57,7 @@ fun TasksScreen(view: View, busy: Boolean, onEdit: (String) -> Unit) {
     }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        item { QuickAdd { title, minutes -> press("addTask", JSONObject().put("title", title).put("minutes", minutes)) } }
+        item { QuickAdd { title, minutes -> press("addTask", JSONObject().put("title", title).put("minutes", minutes).put("tag_id", tag ?: JSONObject.NULL)) } }
         if (view.tags.isNotEmpty()) item {
             androidx.compose.foundation.layout.Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = tag == null, onClick = { tag = null }, label = { Text("All") })
