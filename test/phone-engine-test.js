@@ -149,5 +149,25 @@ assert(!out.view.days.some(d => d.items.some(i => i.task_id === tagged.id || i.t
 out = act('unlink', { task_id: 'after', depends_on_id: tagged.id });
 assert(!view('After').waiting_id && out.change.undo.some(u => u.id === 'link' && u.data), 'Unlink frees it and can be undone');
 
+// Help me make room on the phone
+clock = at(9, 0);
+records.tasks = [];
+records.tags = [];
+records.dependencies = [];
+records.day_events = [];
+records.work_sessions = [];
+act('addTask', { title: 'Deep work', minutes: 480 });
+const roomPlan = JSON.parse(globalThis.cronograma.room(JSON.stringify({ records, settings, minutes: 60, title: 'Call', now: new Date(clock).toISOString() })));
+assert(roomPlan.fits === false && roomPlan.options.length >= 2, 'Phone room planner returns suggestions when day is full');
+const extendOpt = roomPlan.options.find(o => o.id === 'extend');
+out = act('makeRoom', extendOpt.action);
+assert(out.view.days[0].items.some(i => i.kind === 'exception' && i.title === 'Call'), 'Applying makeRoom books the time on today');
+assert(out.change.undo.length >= 2, 'makeRoom can be undone');
+
+act('makeRoom', { kind: 'direct', title: 'Later', slot: { start: new Date(at(20, 0)).toISOString(), end: new Date(at(21, 0)).toISOString() } });
+const later = records.day_events.find(e => e.title === 'Later');
+out = act('cancelEvent', { event_id: later.id });
+assert(!records.day_events.some(e => e.id === later.id), 'A booking for later can be cancelled');
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 process.exit(failed ? 1 : 0);

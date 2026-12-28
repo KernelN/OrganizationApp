@@ -110,12 +110,13 @@ export class CronoTagPauseDialog extends LitElement {
     const covered = subtree(this.tag.id, tags);
     const shared = pauseImpact(this.tag.id, tags, appState.tasks, new Date());
     const names = task => tags.filter(t => task.tag_ids.includes(t.id) && !covered.has(t.id)).map(t => t.name).join(', ');
+    const editing = isOwnPaused(this.tag, new Date());
     const past = this.until && this.until <= formatDateISO(new Date());
 
     return html`
       <div class="backdrop" @click=${this._close}>
-        <div class="modal" role="dialog" aria-modal="true" aria-label="Pause ${this.tag.name}" @click=${e => e.stopPropagation()}>
-          <h3>Pause ${this.tag.name}</h3>
+        <div class="modal" role="dialog" aria-modal="true" aria-label="${editing ? 'Change resume date for' : 'Pause'} ${this.tag.name}" @click=${e => e.stopPropagation()}>
+          <h3>${editing ? `Paused: ${this.tag.name}` : `Pause ${this.tag.name}`}</h3>
           <p>Its tasks${covered.size > 1 ? ' and subtags' : ''} leave the plan until you resume it. Nothing is deleted.</p>
           <label>Resume on (optional)</label>
           <crono-date-picker .value=${this.until} @crono-date-change=${e => (this.until = e.detail.value)}></crono-date-picker>
@@ -127,7 +128,7 @@ export class CronoTagPauseDialog extends LitElement {
           ` : ''}
           <div class="actions">
             <button type="button" class="crono-btn crono-btn-secondary" @click=${this._close}>Cancel</button>
-            <button type="button" class="crono-btn crono-btn-primary" ?disabled=${past} @click=${this._confirm}>Pause</button>
+            <button type="button" class="crono-btn crono-btn-primary" ?disabled=${past} @click=${this._confirm}>${editing ? 'Save' : 'Pause'}</button>
           </div>
         </div>
       </div>

@@ -19,6 +19,8 @@ data class Item(
 ) {
     val label get() = if (icon.isEmpty()) title else "$icon $title"
     val isTask get() = kind.isEmpty()
+    /** Time set aside that has not begun, so it can still be cancelled. */
+    val isBooking get() = kind == "exception" && eventId.isNotEmpty() && Instant.parse(start).isAfter(Instant.now())
 
     /** What an action needs to know which block was meant. */
     fun args(): JSONObject = JSONObject().put("task_id", taskId).put("item_key", itemKey).put("start", start).put("end", end)
@@ -37,7 +39,29 @@ data class Task(
 ) {
     val held get() = paused || waitingId.isNotEmpty()
 }
-data class Tag(val id: String, val name: String, val color: String)
+data class Tag(val id: String, val name: String, val color: String, val paused: Boolean = false)
+
+data class RoomOption(val id: String, val title: String, val cost: String, val recommended: Boolean, val action: JSONObject)
+data class RoomItem(val key: String, val taskId: String, val title: String, val minutes: Int, val kind: String, val occurrenceId: String, val cost: String)
+data class RoomPlan(
+    val fits: Boolean, val minutes: Int, val title: String, val neededMinutes: Int, val summary: String,
+    val slot: JSONObject, val options: List<RoomOption>, val customizable: List<RoomItem>
+)
+
+fun roomPlanOf(data: JSONObject): RoomPlan = RoomPlan(
+    fits = data.getBoolean("fits"),
+    minutes = data.getInt("minutes"),
+    title = data.getString("title"),
+    neededMinutes = data.getInt("needed_minutes"),
+    summary = data.getString("summary"),
+    slot = data.getJSONObject("slot"),
+    options = data.getJSONArray("options").map { o ->
+        RoomOption(o.getString("id"), o.getString("title"), o.getString("cost"), o.optBoolean("recommended"), o.getJSONObject("action"))
+    },
+    customizable = data.getJSONArray("customizable").map { c ->
+        RoomItem(c.getString("key"), c.getString("task_id"), c.getString("title"), c.getInt("minutes"), c.getString("kind"), c.optString("occurrence_id"), c.getString("cost"))
+    }
+)
 
 data class View(
     val current: Item? = null,
@@ -88,7 +112,7 @@ fun viewOf(record: Record?): View {
                 t.optBoolean("paused"), t.optString("waiting_id"), t.optString("waiting_for")
             )
         },
-        tags = data.getJSONArray("tags").map { Tag(it.getString("id"), it.getString("name"), it.getString("color")) }
+        tags = data.getJSONArray("tags").map { Tag(it.getString("id"), it.getString("name"), it.getString("color"), it.optBoolean("paused")) }
     )
 }
 

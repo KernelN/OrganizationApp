@@ -6,7 +6,7 @@
  *  - session  { id, task_id, item_key, occurrence_id, is_catchup, start, planned_end, end, status }
  *             status: 'provisional' | 'confirmed' | 'skipped'
  *  - event    { id, type, date, start, end, title, meal_slot_id }
- *             type: 'meal' | 'break' | 'exception' | 'fresh_start' | 'lighter' | 'morning_ack'
+ *             type: 'meal' | 'break' | 'exception' | 'fresh_start' | 'lighter' | 'morning_ack' | 'extend'
  *  - meal slot{ id, name, icon, duration_minutes, preferred_time, latest_time, days }
  */
 import { formatDateISO, parseHHMMToMins, parseISOToLocalDate, getDayOfWeekIndex } from '../utils/date-utils.js';
@@ -72,6 +72,16 @@ export function lightDay(events = [], dateStr) {
   return found;
 }
 
+/** Extra work minutes added by "extend today" day_events, keyed by YYYY-MM-DD. */
+export function extraWorkMinutes(events = []) {
+  const byDate = {};
+  for (const e of events) {
+    if (e.type !== 'extend' || !e.date || !(e.minutes > 0)) continue;
+    byDate[e.date] = (byDate[e.date] || 0) + e.minutes;
+  }
+  return byDate;
+}
+
 /** Break minutes already used on a day. Meals never count here. */
 export function breakMinutesTaken(events = [], dateStr) {
   return events
@@ -128,6 +138,12 @@ export function planReserves({ nowMs, horizonMs, live = {}, workWindows = {}, bu
   const active = activeEvent(events, nowMs);
   if (active) {
     add({ id: `event:${active.id}`, kind: active.type, title: active.title, event_id: active.id, is_current: true, start: active.start, end: active.end });
+  }
+
+  // Booked exceptions later today (e.g. from "Help me make room")
+  for (const e of events) {
+    if (e.type !== 'exception' || e === active || ms(e.start) <= nowMs || ms(e.start) >= horizonMs) continue;
+    add({ id: `event:${e.id}`, kind: 'exception', title: e.title || 'Time set aside', event_id: e.id, start: e.start, end: e.end });
   }
 
   const today = formatDateISO(new Date(nowMs));

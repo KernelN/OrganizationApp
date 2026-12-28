@@ -157,9 +157,10 @@ class TimeSlot {
  * @param {Object} workWindows - { monday: [{start, end}], ... }
  * @param {Object} breakWindows - { monday: [{start, end}], ... }
  * @param {number} slotSizeHours - e.g. 0.25 for 15 minutes
+ * @param {Object|null} [extraMinutesByDate] - Optional map of YYYY-MM-DD -> extra minutes extending that day's last work window
  * @returns {Array<{ start: string, end: string, dayOfWeek: number, duration_hours: number, is_break: boolean, occupied: boolean, tagReserved: boolean }>}
  */
-export function generateTimeSlots(now, horizon, workWindows = {}, breakWindows = {}, slotSizeHours = 0.25) {
+export function generateTimeSlots(now, horizon, workWindows = {}, breakWindows = {}, slotSizeHours = 0.25, extraMinutesByDate = null) {
   const slots = [];
   const startLocal = new Date(now);
   const endLocal = new Date(horizon);
@@ -199,10 +200,26 @@ export function generateTimeSlots(now, horizon, workWindows = {}, breakWindows =
     const day = dayCursor.getDate();
     const dayIdx = (dayCursor.getDay() + 6) % 7;
     const dayName = DAY_NAMES[dayIdx];
-    const dayWorkWindows = parsedWork[dayName];
+    const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    const extraMins = extraMinutesByDate ? (extraMinutesByDate[dateStr] || 0) : 0;
+    let dayWorkWindows = parsedWork[dayName];
+    if (extraMins > 0) {
+      if (dayWorkWindows.length > 0) {
+        dayWorkWindows = dayWorkWindows.map((w, idx) => idx === dayWorkWindows.length - 1
+          ? { startMins: w.startMins, endMins: Math.min(1440, w.endMins + extraMins) }
+          : w);
+      } else {
+        const baseMins = dateStr === formatDateISO(startLocal)
+          ? startLocal.getHours() * 60 + startLocal.getMinutes()
+          : 9 * 60;
+        const startMins = Math.ceil(baseMins / slotMins) * slotMins;
+        if (startMins < 1440) {
+          dayWorkWindows = [{ startMins, endMins: Math.min(1440, startMins + extraMins) }];
+        }
+      }
+    }
 
     if (dayWorkWindows.length > 0) {
-      const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
       const dayBreakWindows = parsedBreaks[dayName];
       const dayStartDate = new Date(year, month, day, 0, 0, 0, 0);
       const dayEndDate = new Date(year, month, day, 23, 59, 0, 0);

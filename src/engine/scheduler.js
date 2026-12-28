@@ -3,7 +3,7 @@ import { computeAlertLevel, computeSlack } from './alert-evaluator.js';
 import { expandManualWindows, generateAutoWindows, subtractTimeWindows } from './tag-window-expander.js';
 import { takeFirstN, findFirstContiguousBlock, markSlotsOccupied } from './slot-allocator.js';
 import { processRecurrence } from './recurrence-engine.js';
-import { planReserves, creditedMs, runningSession, lightDay } from './live-day.js';
+import { planReserves, creditedMs, runningSession, lightDay, extraWorkMinutes } from './live-day.js';
 import { pauseState } from './pause.js';
 
 /**
@@ -131,12 +131,17 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
 
   const fallbackDays = settings.scheduling_horizon_days || 7;
   const fallbackHorizonMs = nowMs + (fallbackDays * 24 * 60 * 60 * 1000);
-  const horizonMs = Math.max(farthestDeadline || 0, fallbackHorizonMs);
+  // Whole days only: a window ending at the current time would cut its last day short
+  const endOfDay = ms => new Date(ms).setHours(23, 59, 59, 999);
+  const horizonMs = endOfDay(Math.max(farthestDeadline || 0, fallbackHorizonMs));
+  // Repeats stop a day earlier, unless a deadline reaches further: that many days of
+  // them, each with its whole day to fit in
+  const repeatsEnd = new Date(endOfDay(Math.max(farthestDeadline || 0, fallbackHorizonMs - 24 * 60 * 60 * 1000))).toISOString();
   const horizon = new Date(horizonMs).toISOString();
 
   const slotSizeHours = (settings.slot_granularity_minutes || 15) / 60;
   // Schedule today's work from `now` only (never place unfinished work in past hours)
-  const allSlots = generateTimeSlots(nowObj, horizon, settings.work_windows || {}, settings.break_windows || {}, slotSizeHours);
+  const allSlots = generateTimeSlots(nowObj, horizon, settings.work_windows || {}, settings.break_windows || {}, slotSizeHours, extraWorkMinutes(live.events));
 
   // Index slots by local YYYY-MM-DD date string for O(1) day lookup
   const slotsByDate = new Map();
@@ -187,7 +192,7 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
   };
 
   // ── Process Recurrence for the Horizon ─────────────────
-  const { instances: recurringInstances, lockedRecurringBlocks } = processRecurrence(tasks, now, horizon, ulidGen, new Set(live.handled || []));
+  const { instances: recurringInstances, lockedRecurringBlocks } = processRecurrence(tasks, now, repeatsEnd, ulidGen, new Set(live.handled || []));
 
   // ── PHASE 1: Reserve Locked Blocks ─────────────────────
   // 1a. One-off locked tasks
@@ -705,7 +710,11 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
     }
 
     // Earliest start enforced by hard dependencies and "not today"
-    let earliestStartMs = task.not_before ? Math.max(nowMs, new Date(task.not_before).getTime()) : nowMs;
+    // A catch-up can be put off on its own, without moving the routine's repeats
+    const notBefore = [task.not_before, task.is_catchup_instance && task.catchup_not_before]
+      .filter(Boolean)
+      .map(t => new Date(t).getTime());
+    let earliestStartMs = Math.max(nowMs, ...notBefore);
     for (const { key } of prereqs) {
       const prereqEndMs = taskEndTimeMap.get(key);
       if (prereqEndMs !== undefined && prereqEndMs > earliestStartMs) {

@@ -214,8 +214,7 @@ export class CronoCalendarDayView extends LitElement {
     // Filter blocks for selected date and merge contiguous task slots into single task blocks
     const rawDayBlocks = this.blocks.filter(b => {
       if (!b.start) return false;
-      const bDateStr = formatDateISO(new Date(b.start));
-      return bDateStr === this.selectedDate || b.start.startsWith(this.selectedDate);
+      return formatDateISO(new Date(b.start)) === this.selectedDate;
     });
     const dayBlocks = mergeContiguousBlocks(rawDayBlocks);
 
@@ -308,10 +307,12 @@ export class CronoCalendarDayView extends LitElement {
             const startDate = new Date(block.start);
             const endDate = new Date(block.end);
             const startMins = startDate.getHours() * 60 + startDate.getMinutes();
-            const endMins = endDate.getHours() * 60 + endDate.getMinutes();
+            const endMins = formatDateISO(endDate) === this.selectedDate
+              ? endDate.getHours() * 60 + endDate.getMinutes()
+              : 1440;
 
             const topPx = startMins;
-            const heightPx = Math.max(24, endMins - startMins);
+            const heightPx = Math.max(15, endMins - startMins);
             const task = this.tasks.find(t => t.id === block.task_id) || { title: block.title || 'Task', color: '#6366F1' };
 
             return html`

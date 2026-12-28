@@ -284,7 +284,8 @@ class TodoWidget : GlanceAppWidget() {
                 sheet(context, "add", if (list.startsWith("tag:")) list.removePrefix("tag:") else "")
             )
             UndoRow(shown)
-            if (tasks.isEmpty()) Words("Nothing to do here", quiet = true, modifier = GlanceModifier.padding(4.dp))
+            val pausedTag = list.startsWith("tag:") && shown.view.tags.firstOrNull { "tag:${it.id}" == list }?.paused == true
+            if (tasks.isEmpty()) Words(if (pausedTag) "This tag is paused" else "Nothing to do here", quiet = true, modifier = GlanceModifier.padding(4.dp))
             else LazyColumn(GlanceModifier.fillMaxSize()) {
                 items(tasks) { task -> TodoRow(context, task) }
             }

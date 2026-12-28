@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.unit.dp
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.state.updateAppWidgetState
@@ -50,9 +51,17 @@ class TodoConfigActivity : ComponentActivity() {
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text("What should this list show?", style = MaterialTheme.typography.titleLarge)
-                        for (list in listOf("today", "inbox") + view.tags.map { "tag:${it.id}" }) {
+                        for (list in listOf("today", "inbox")) {
                             FilledTonalButton(onClick = { choose(list) }, modifier = Modifier.fillMaxWidth()) {
                                 Text(if (list == "today") "Today" else todoTitle(view, list))
+                            }
+                        }
+                        for (tag in view.tags.sortedBy { it.paused }) {
+                            FilledTonalButton(
+                                onClick = { choose("tag:${tag.id}") },
+                                modifier = Modifier.fillMaxWidth().alpha(if (tag.paused) 0.55f else 1f)
+                            ) {
+                                Text(if (tag.paused) "${tag.name} · Paused" else tag.name)
                             }
                         }
                     }

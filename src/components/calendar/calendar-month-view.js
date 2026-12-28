@@ -209,8 +209,7 @@ export class CronoCalendarMonthView extends LitElement {
           const isToday = d.dateStr === todayStr;
           const rawDayBlocks = this.blocks.filter(b => {
             if (!b.start) return false;
-            const bDateStr = formatDateISO(new Date(b.start));
-            return bDateStr === d.dateStr || b.start.startsWith(d.dateStr);
+            return formatDateISO(new Date(b.start)) === d.dateStr;
           });
           const dayBlocks = mergeContiguousBlocks(rawDayBlocks);
           const dayTagWindows = (this.tagWindowsComputed || []).filter(tw => tw.date === d.dateStr);

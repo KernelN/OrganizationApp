@@ -467,6 +467,7 @@ class AppState {
       const updated = await this.dal.updateTask(id, updates);
       const idx = this.tasks.findIndex(t => t.id === id);
       if (idx !== -1) this.tasks[idx] = updated;
+      await this._settlePauses();
       this.triggerRecompute();
       this.debounceSync();
       this.notify();
@@ -611,6 +612,7 @@ class AppState {
       if (!this.dependencies.some(d => d.id === dep.id)) {
         this.dependencies.push(dep);
       }
+      await this._settlePauses();
       this.triggerRecompute();
       this.debounceSync();
       this.notify();

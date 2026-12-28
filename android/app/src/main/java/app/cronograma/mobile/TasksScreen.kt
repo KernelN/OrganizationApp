@@ -71,7 +71,12 @@ fun TasksScreen(view: View, busy: Boolean, onEdit: (String) -> Unit) {
         if (view.tags.isNotEmpty()) item {
             androidx.compose.foundation.layout.Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = tag == null, onClick = { tag = null }, label = { Text("All") })
-                for (option in view.tags) FilterChip(selected = tag == option.id, onClick = { tag = option.id }, label = { Text(option.name) })
+                for (option in view.tags.sortedBy { it.paused }) FilterChip(
+                    selected = tag == option.id,
+                    onClick = { tag = option.id },
+                    modifier = Modifier.alpha(if (option.paused) 0.55f else 1f),
+                    label = { Text(if (option.paused) "${option.name} · Paused" else option.name) }
+                )
             }
         }
         if (inbox.isNotEmpty()) {

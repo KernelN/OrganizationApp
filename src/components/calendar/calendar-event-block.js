@@ -20,7 +20,7 @@ export class CronoCalendarEventBlock extends LitElement {
         height: 100%;
         width: 100%;
         border-radius: var(--radius-sm);
-        padding: 4px 8px;
+        padding: 1px 8px;
         display: flex;
         align-items: center;
         font-size: 12px;

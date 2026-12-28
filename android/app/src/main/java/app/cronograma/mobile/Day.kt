@@ -49,6 +49,22 @@ object Day {
         AppScope.launch { undoNow(context.applicationContext) }
     }
 
+    /** Evaluates "Help me make room" options via the shared JS engine without mutating storage. */
+    suspend fun planRoom(context: Context, minutes: Int, title: String): RoomPlan = withContext(Dispatchers.IO) {
+        seed(context)
+        val store = Store.get(context)
+        val records = JSONObject()
+        for (name in COLLECTIONS) records.put(name, JSONArray(store.records().all(name).map { it.json() }))
+        val input = JSONObject()
+            .put("records", records)
+            .put("settings", store.records().get("settings", "user_settings")!!.json())
+            .put("minutes", minutes)
+            .put("title", title)
+            .put("now", Instant.now().toString())
+        val raw = withEngine(context) { js -> js.evaluate<String>("cronograma.room(${JSONObject.quote(input.toString())})") }
+        roomPlanOf(JSONObject(raw))
+    }
+
     /** Undoes the last change, whether it was made on a screen or, maybe long ago, on a widget. */
     suspend fun undoNow(context: Context) {
         val inMemory = change.value?.undo?.takeIf { it.length() > 0 }

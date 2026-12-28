@@ -6,6 +6,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -43,17 +45,9 @@ class SheetActivity : ComponentActivity() {
                         finish()
                     })
                 } else ModalBottomSheet(onDismissRequest = ::finish, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-                    Column(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 24.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (kind == "cameup") {
-                            Text("Something came up. About how long?")
-                            var what by remember { mutableStateOf("") }
-                            Actions {
-                                for (minutes in listOf(30, 60, 120, 180)) FilledTonalButton(onClick = {
-                                    press("cameUp", JSONObject().put("minutes", minutes).put("title", what.trim()))
-                                }) { Text(duration(minutes)) }
-                            }
-                            OutlinedTextField(value = what, onValueChange = { what = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-                                label = { Text("What is it? (optional)") })
+                            SomethingCameUpContent { action, args -> press(action, args) }
                         } else {
                             val tag = view?.tags?.firstOrNull { it.id == id }
                             if (tag != null) Text("In ${tag.name}", color = Muted)

@@ -5,8 +5,10 @@ import { describeNow, suggestMeal, breakMinutesTaken } from '../../engine/live-d
 import * as actions from '../../state/live-actions.js';
 import { formatDateISO, formatHHMM, formatDuration, parseHHMMToMins, getDayName, getDayOfWeekIndex } from '../../utils/date-utils.js';
 import { pauseState } from '../../engine/pause.js';
+import { planRoom } from '../../engine/make-room.js';
 
 const LENGTHS = [15, 30, 60, 120];
+const ROOM_LENGTHS = [30, 60, 120, 180];
 
 /**
  * <crono-now-view> — The first screen: what to do now, what is next, and the
@@ -98,12 +100,38 @@ export class CronoNowView extends LitElement {
       .change { border-left: 3px solid var(--accent); }
       .row { display: flex; gap: var(--space-sm); align-items: center; flex-wrap: wrap; }
       .row .crono-input { flex: 1 1 160px; width: auto; }
+      .room-option {
+        display: flex;
+        flex-direction: column;
+        gap: var(--space-xs);
+        padding: var(--space-sm) var(--space-md);
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        text-align: left;
+        cursor: pointer;
+        color: var(--text-primary);
+      }
+      .room-option:hover { border-color: var(--border-hover); }
+      .room-option.recommended { border-color: var(--accent); background: var(--accent-muted); }
+      .room-option strong { font-size: 14px; }
+      .custom-item {
+        display: flex;
+        align-items: center;
+        gap: var(--space-sm);
+        padding: var(--space-xs) var(--space-sm);
+        background: var(--bg-surface);
+        border-radius: var(--radius-sm);
+        cursor: pointer;
+        font-size: 13px;
+      }
+      .custom-item span { flex: 1; min-width: 0; }
       .pool { display: flex; justify-content: space-between; gap: var(--space-md); font-size: 13px; }
       .crono-btn:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
       /* Phones keep it short: the next two things, without the day's meal list */
       @media (max-width: 1023px) {
-        .upcoming li:nth-child(n + 3) { display: none; }
+        .upcoming li:nth-child(n + 3):not(.booked) { display: none; }
         .desktop-only { display: none; }
         .hero { padding: var(--space-md); }
         .hero .actions .crono-btn { flex: 1 1 auto; }
@@ -130,7 +158,11 @@ export class CronoNowView extends LitElement {
     justOne: { state: true },
     quickTitle: { state: true },
     quickMinutes: { state: true },
-    busyTitle: { state: true }
+    busyTitle: { state: true },
+    busyMode: { state: true }, // 'now' | 'room'
+    roomPlan: { state: true },
+    customizing: { state: true },
+    customKeys: { state: true }
   };
 
   constructor() {
@@ -141,12 +173,73 @@ export class CronoNowView extends LitElement {
     this.quickTitle = '';
     this.quickMinutes = 0;
     this.busyTitle = '';
+    this.busyMode = 'now';
+    this.roomPlan = null;
+    this.customizing = false;
+    this.customKeys = [];
   }
 
   _act(action, ...args) {
     this.chooser = '';
     this.busyTitle = '';
+    this.busyMode = 'now';
+    this.roomPlan = null;
+    this.customizing = false;
+    this.customKeys = [];
     return appState.perform(action(appState.liveState(), ...args, new Date().toISOString()));
+  }
+
+  _checkRoom(minutes) {
+    const plan = planRoom({
+      tasks: appState.tasks,
+      tags: appState.tags,
+      dependencies: appState.dependencies,
+      settings: appState.settings,
+      live: {
+        sessions: appState.sessions,
+        events: appState.events,
+        mealSlots: appState.mealSlots,
+        breakPool: appState.settings.break_pool,
+        handled: appState.occurrences.map(o => o.id)
+      },
+      now: new Date().toISOString(),
+      minutes,
+      title: this.busyTitle.trim()
+    });
+    if (plan.fits) {
+      return this._act(actions.applyMakeRoom, { kind: 'direct', minutes: plan.minutes, title: plan.title, slot: plan.slot });
+    }
+    this.roomPlan = plan;
+    this.customizing = false;
+    this.customKeys = [];
+  }
+
+  _toggleCustomKey(key) {
+    this.customKeys = this.customKeys.includes(key)
+      ? this.customKeys.filter(k => k !== key)
+      : [...this.customKeys, key];
+  }
+
+  /** The title as typed now, even if it was written after the suggestions came up. */
+  _applyRoom(choice) {
+    return this._act(actions.applyMakeRoom, { ...choice, title: this.busyTitle.trim() || choice.title });
+  }
+
+  _applyCustomRoom() {
+    if (!this.roomPlan) return;
+    const chosen = this.roomPlan.customizable.filter(it => this.customKeys.includes(it.key));
+    const task_ids = chosen.filter(it => it.kind === 'move').map(it => it.task_id);
+    const catchup_task_ids = chosen.filter(it => it.kind === 'catchup').map(it => it.task_id);
+    const occurrences = chosen.filter(it => it.kind === 'skip' && it.occurrence_id).map(it => ({ id: it.occurrence_id, task_id: it.task_id }));
+    return this._applyRoom({
+      kind: 'custom',
+      minutes: this.roomPlan.minutes,
+      title: this.roomPlan.title,
+      slot: this.roomPlan.slot,
+      task_ids,
+      catchup_task_ids,
+      occurrences
+    });
   }
 
   _task(id) {
@@ -267,15 +360,20 @@ export class CronoNowView extends LitElement {
         <a class="link" href="#/calendar">See the whole day</a>
       </div>
       <ul class="upcoming">
-        ${rest.map(b => html`
-          <li class="item ${b.kind ? 'reserve' : ''}">
+        ${rest.map(b => {
+          const booked = b.kind === 'exception' && new Date(b.start) > Date.now();
+          return html`
+          <li class="item ${b.kind ? 'reserve' : ''} ${booked ? 'booked' : ''}">
             ${this._strip(b)}
             <span class="when">${formatHHMM(b.start)}</span>
             <span class="what">${this._name(b)}</span>
             ${b.kind || b.is_locked ? '' : html`
               <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._act(actions.startTask, b)}>Start</button>`}
+            ${booked ? html`
+              <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._act(actions.cancelEvent, b.event_id)}>Cancel</button>` : ''}
           </li>
-        `)}
+        `;
+        })}
       </ul>
     `;
   }
@@ -283,7 +381,13 @@ export class CronoNowView extends LitElement {
   _renderDayButtons() {
     const now = Date.now();
     const typical = appState.settings.break_pool?.typical_minutes || 15;
-    const toggle = name => (this.chooser = this.chooser === name ? '' : name);
+    // Suggestions are for the moment they were made, so reopening starts over
+    const toggle = name => {
+      this.chooser = this.chooser === name ? '' : name;
+      this.roomPlan = null;
+      this.customizing = false;
+      this.customKeys = [];
+    };
     return html`
       <div class="day-buttons">
         <button class="crono-btn crono-btn-secondary" aria-expanded=${this.chooser === 'eat'} @click=${() => toggle('eat')}>
@@ -297,17 +401,78 @@ export class CronoNowView extends LitElement {
         </button>
       </div>
       ${this.chooser === 'eat' ? this._renderMeals(now) : ''}
-      ${this.chooser === 'busy' ? html`
-        <div class="panel">
+      ${this.chooser === 'busy' ? this._renderBusy() : ''}
+    `;
+  }
+
+  _renderBusy() {
+    const plan = this.roomPlan;
+    const freed = plan
+      ? plan.customizable.filter(it => this.customKeys.includes(it.key)).reduce((s, it) => s + it.minutes, 0)
+      : 0;
+    return html`
+      <div class="panel">
+        <div class="actions">
+          <button type="button" class="crono-btn crono-btn-secondary crono-btn-sm chip"
+            aria-pressed=${this.busyMode === 'now'}
+            @click=${() => { this.busyMode = 'now'; this.roomPlan = null; }}>It's happening now</button>
+          <button type="button" class="crono-btn crono-btn-secondary crono-btn-sm chip"
+            aria-pressed=${this.busyMode === 'room'}
+            @click=${() => { this.busyMode = 'room'; this.roomPlan = null; }}>Help me make room</button>
+        </div>
+
+        <input class="crono-input" aria-label="What is it? (optional)" placeholder="What is it? (optional)" .value=${this.busyTitle} @input=${e => (this.busyTitle = e.target.value)} />
+
+        ${this.busyMode === 'now' ? html`
           <p>About how long?</p>
           <div class="actions">
             ${LENGTHS.map(m => html`
               <button class="crono-btn crono-btn-secondary" @click=${() => this._act(actions.somethingCameUp, { minutes: m, title: this.busyTitle.trim() })}>${formatDuration(m / 60)}</button>
             `)}
           </div>
-          <input class="crono-input" aria-label="What is it? (optional)" placeholder="What is it? (optional)" .value=${this.busyTitle} @input=${e => (this.busyTitle = e.target.value)} />
-        </div>
-      ` : ''}
+        ` : html`
+          <p>How much time do you want today?</p>
+          <div class="actions">
+            ${ROOM_LENGTHS.map(m => html`
+              <button class="crono-btn crono-btn-secondary chip" aria-pressed=${plan?.minutes === m}
+                @click=${() => this._checkRoom(m)}>${formatDuration(m / 60)}</button>
+            `)}
+          </div>
+
+          ${plan ? html`
+            <p class="muted">${plan.summary}${plan.options.length > 1 ? ' Best option first:' : ''}</p>
+            ${plan.options.map(opt => html`
+              <button type="button" class="room-option ${opt.recommended ? 'recommended' : ''}"
+                @click=${() => this._applyRoom(opt.action)}>
+                <strong>${opt.title}</strong>
+                <span class="muted">${opt.cost}</span>
+              </button>
+            `)}
+            ${plan.customizable.length ? html`
+              <div class="row">
+                <button type="button" class="crono-btn crono-btn-secondary crono-btn-sm"
+                  @click=${() => (this.customizing = !this.customizing)}>
+                  ${this.customizing ? 'Hide Customize' : 'Customize'}
+                </button>
+              </div>
+              ${this.customizing ? html`
+                ${plan.customizable.map(it => html`
+                  <label class="custom-item">
+                    <input type="checkbox" .checked=${this.customKeys.includes(it.key)} @change=${() => this._toggleCustomKey(it.key)} />
+                    <span><strong>${it.title}</strong> (${formatDuration(it.minutes / 60)}) — ${it.cost}</span>
+                  </label>
+                `)}
+                <div class="row">
+                  <span class="muted">Freed ${formatDuration(freed / 60)} of ${formatDuration(plan.needed_minutes / 60)}</span>
+                  <button type="button" class="crono-btn crono-btn-primary crono-btn-sm"
+                    ?disabled=${this.customKeys.length === 0}
+                    @click=${() => this._applyCustomRoom()}>Apply</button>
+                </div>
+              ` : ''}
+            ` : ''}
+          ` : ''}
+        `}
+      </div>
     `;
   }
 

@@ -14,15 +14,12 @@ import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 
-private val LENGTHS = listOf(30, 60, 120, 180)
-
 @Composable
 fun NowScreen(view: View, now: Instant, busy: Boolean, onChangeSomething: () -> Unit, onWholeDay: () -> Unit) {
     val context = LocalContext.current
     fun press(action: String, args: JSONObject = JSONObject()) = Day.press(context, action, args)
 
     var chooser by remember { mutableStateOf("") }
-    var busyWith by remember { mutableStateOf("") }
     var justOne by remember { mutableStateOf(false) }
     val closed = view.lightClosed == true
     val focus = justOne && view.lightClosed == false
@@ -175,16 +172,10 @@ fun NowScreen(view: View, now: Instant, busy: Boolean, onChangeSomething: () -> 
         }
 
         if (chooser == "busy") Panel {
-            Text("Something came up. About how long?")
-            Actions {
-                for (minutes in LENGTHS) Secondary(duration(minutes)) {
-                    press("cameUp", JSONObject().put("minutes", minutes).put("title", busyWith.trim()))
-                    chooser = ""
-                    busyWith = ""
-                }
+            SomethingCameUpContent(busy) { action, args ->
+                chooser = ""
+                press(action, args)
             }
-            OutlinedTextField(value = busyWith, onValueChange = { busyWith = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("What is it? (optional)") })
         }
 
         if (view.breakUsed != null) Text("Break time used: ${view.breakUsed} of ${view.breakTotal} min", color = Muted, style = MaterialTheme.typography.bodySmall)
@@ -197,6 +188,7 @@ fun NowScreen(view: View, now: Instant, busy: Boolean, onChangeSomething: () -> 
             }
             for (item in rest) BlockRow(item) {
                 if (item.isTask && !item.locked) TextButton(onClick = { press("startTask", item.args()) }, enabled = !busy) { Text("Start") }
+                if (item.isBooking) TextButton(onClick = { press("cancelEvent", item.args()) }, enabled = !busy) { Text("Cancel") }
             }
         }
 

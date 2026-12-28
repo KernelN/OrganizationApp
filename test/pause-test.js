@@ -92,6 +92,10 @@ console.log('Coming back');
   const resume = actions.resumeTag({ tags: paused('uni'), tasks: [daily], occurrences: [] }, 'uni', at(9, 10));
   assert(resume.ops.filter(o => o.collection === 'occurrences').length === 4 && resume.ops.at(-1).after.paused_at === null,
     'Resuming by hand writes what is owed first');
+
+  const overdue = task('overdue', { deadline: at(10, 23, 59) });
+  const moved = actions.moveDeadline({ tasks: [overdue] }, 'overdue', at(26, 10));
+  assert(moved.ops[0].after.deadline === at(27, 23, 59), 'Moving an overdue deadline after a pause lands on tomorrow');
 }
 
 console.log('Pausing by hand');

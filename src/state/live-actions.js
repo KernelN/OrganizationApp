@@ -6,7 +6,7 @@
  * `repack` is true when the action frees or takes time, so the plan should be
  * laid out again instead of keeping blocks where they were.
  */
-import { advanceRecurrenceOccurrence, occurrenceId, formatDateISO, parseHHMMToMins, getDayName } from '../utils/date-utils.js';
+import { advanceRecurrenceOccurrence, occurrenceId, formatDateISO, formatHHMM, parseHHMMToMins, getDayName } from '../utils/date-utils.js';
 import { runningSession, activeEvent, lightDay, creditedMs } from '../engine/live-day.js';
 import { generateULID } from '../utils/ulid.js';
 import { catchupId } from '../engine/routine-state.js';
@@ -176,7 +176,8 @@ export function notToday(state, { session, block }, now) {
     // Move past whichever day the block was scheduled on (today or a future day)
     const base = source.start && ms(source.start) > ms(now) ? new Date(source.start) : new Date(now);
     base.setHours(24, 0, 0, 0);
-    ops.push(taskOp(task, { not_before: iso(base) }, now));
+    const field = source.item_key.includes(':catchup:') ? 'catchup_not_before' : 'not_before';
+    ops.push(taskOp(task, { [field]: iso(base) }, now));
   }
   return { label: 'Not today', ops, repack: true };
 }
@@ -204,6 +205,88 @@ export function startBreak(state, minutes, now) {
 
 export function somethingCameUp(state, { minutes, title }, now) {
   return startEvent(state, now, minutes, { type: 'exception', title: title || 'Something came up' }, 'Time set aside');
+}
+
+/**
+ * Applies a "Help me make room" choice (direct booking, move, skip, extend, or custom).
+ * @param {Object} state
+ * @param {Object} choice - { kind, minutes, title, slot, task_ids, catchup_task_ids, occurrences, extend_minutes }
+ * @param {Date|string} now
+ */
+export function applyMakeRoom(state, choice, now) {
+  if (!choice?.slot?.start || !choice?.slot?.end) return null;
+  const nowMs = ms(now);
+  const today = formatDateISO(now);
+  const ops = [];
+  const bookingId = generateULID();
+
+  // A suggestion picked a while after it was made starts from now instead
+  let start = ms(choice.slot.start);
+  let end = ms(choice.slot.end);
+  if (start < nowMs - MINUTE) {
+    const grid = 15 * MINUTE;
+    const later = Math.ceil(nowMs / grid) * grid;
+    end += later - start;
+    start = later;
+  }
+
+  // If the booked time starts now, stop whatever is currently running
+  if (start <= nowMs) {
+    ops.push(...stopEverything(state, now));
+  }
+
+  // Move chosen flexible tasks, or a routine's catch-ups, to tomorrow
+  const tomorrow = new Date(now);
+  tomorrow.setHours(24, 0, 0, 0);
+  for (const [field, ids] of [['not_before', choice.task_ids], ['catchup_not_before', choice.catchup_task_ids]]) {
+    for (const id of ids || []) {
+      const task = state.tasks.find(t => t.id === id);
+      if (task) ops.push(taskOp(task, { [field]: iso(tomorrow) }, now));
+    }
+  }
+
+  // Skip chosen routine repeats today with no backlog
+  for (const occ of choice.occurrences || []) {
+    if (occ?.id && occ?.task_id) ops.push(occurrenceOp(occ.id, occ.task_id, 'skipped', now));
+  }
+
+  // Extend today's work window
+  if (choice.extend_minutes > 0) {
+    ops.push(eventOp({
+      id: generateULID(),
+      type: 'extend',
+      date: today,
+      minutes: choice.extend_minutes,
+      booking_id: bookingId,
+      start: iso(now),
+      end: iso(now)
+    }));
+  }
+
+  // Book the requested time block
+  ops.push(eventOp({
+    id: bookingId,
+    type: 'exception',
+    date: formatDateISO(new Date(start)),
+    start: iso(start),
+    end: iso(end),
+    title: (choice.title || '').trim() || 'Time set aside'
+  }));
+
+  const what = choice.kind === 'direct'
+    ? 'Booked'
+    : choice.kind === 'extend'
+      ? 'Today extended, booked'
+      : 'Room made,';
+  return { label: `${what} ${formatHHMM(start)}–${formatHHMM(end)}`, ops, repack: true };
+}
+
+/** Removes a booking that has not started yet, and any extension of the day made for it. */
+export function cancelEvent(state, eventId, now) {
+  const event = state.events.find(e => e.id === eventId);
+  if (!event || ms(event.start) <= ms(now)) return null;
+  const linked = state.events.filter(e => e.type === 'extend' && e.booking_id === eventId);
+  return { label: 'Booking cancelled', ops: [event, ...linked].map(e => ({ collection: 'day_events', id: e.id, after: null })), repack: true };
 }
 
 /** Lengthens or shortens the running meal, break or interruption. Zero finishes it. */
@@ -370,11 +453,12 @@ export function unlinkDependency(state, taskId, prereqId) {
   return { label: 'Unlinked', ops: links.map(d => rowOp('dependencies', null, d.id)), repack: true };
 }
 
-/** Moves a deadline one day later. */
+/** Moves a deadline one day later (or to tomorrow if already overdue). */
 export function moveDeadline(state, taskId, now) {
   const task = state.tasks.find(t => t.id === taskId);
   if (!task?.deadline) return null;
-  const next = new Date(task.deadline);
-  next.setDate(next.getDate() + 1);
-  return { label: 'Deadline moved a day', ops: [taskOp(task, { deadline: iso(next) }, now)], repack: true };
+  const old = new Date(task.deadline);
+  const base = new Date(Math.max(old.getTime(), ms(now)));
+  const next = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1, old.getHours(), old.getMinutes(), old.getSeconds());
+  return { label: 'Deadline moved', ops: [taskOp(task, { deadline: iso(next) }, now)], repack: true };
 }

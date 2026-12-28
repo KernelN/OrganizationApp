@@ -195,5 +195,20 @@ console.log('--- Testing Recurrence Utilities & New Tweaks ---');
   assert(hasCatchup, 'Schedule allocated catch-up block for accumulated session');
 }
 
+// The planning window covers whole days, so a repeat on its last day has all of that day
+{
+  const hours = Object.fromEntries(['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+    .map(d => [d, [{ start: '09:00', end: '17:00' }]]));
+  const daily = {
+    id: 'DAILY', title: 'Daily', duration_hours: 1, priority: 0, status: 'active', tag_ids: [],
+    recurrence: { type: 'daily', interval: 1, next_occurrence: new Date(2026, 0, 5, 9, 0).toISOString() }
+  };
+  for (const hour of [7, 9, 13]) {
+    const now = new Date(2026, 0, 5, hour, 0).toISOString();
+    const schedule = computeSchedule([daily], [], [], { work_windows: hours, scheduling_horizon_days: 7 }, now);
+    assert(schedule.alerts.length === 0, `No missing time reported for the last day of the window (planned at ${hour}:00)`);
+  }
+}
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

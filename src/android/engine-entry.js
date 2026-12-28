@@ -7,6 +7,7 @@ import { computeSchedule } from '../engine/scheduler.js';
 import { describeNow, diffPlans, suggestMeal, breakMinutesTaken } from '../engine/live-day.js';
 import * as actions from '../state/live-actions.js';
 import { pauseState, pausedRepeats, pausedSessions } from '../engine/pause.js';
+import { planRoom } from '../engine/make-room.js';
 import { generateULID } from '../utils/ulid.js';
 import { checkMissedOccurrences, formatDateISO, getDayName, getDayOfWeekIndex, parseHHMMToMins } from '../utils/date-utils.js';
 import { DEFAULT_SETTINGS, DEFAULT_MEAL_SLOTS, buildTask, editTask } from '../data/idb-adapter.js';
@@ -125,6 +126,8 @@ function actionFor(name, args, data, blocks, view, now) {
     case 'lookGood': return actions.acknowledgeMorning(state, now);
     case 'moveDeadline': return actions.moveDeadline(state, args.task_id, now);
     case 'unlink': return actions.unlinkDependency(state, args.task_id, args.depends_on_id);
+    case 'makeRoom': return actions.applyMakeRoom(state, args, now);
+    case 'cancelEvent': return actions.cancelEvent(state, args.event_id, now);
 
     case 'addTask': {
       const task = buildTask({ title: args.title, priority: 0, duration_hours: args.minutes ? args.minutes / 60 : null, tag_ids: args.tag_id ? [args.tag_id] : [] }, generateULID(), now);
@@ -411,4 +414,30 @@ async function sync(host, task, userId) {
   return JSON.stringify({ pending: await engine.pending() });
 }
 
-globalThis.cronograma = { run, defaults, sync };
+/**
+ * Evaluates "Help me make room" options without mutating anything.
+ * @param {string} json - { records, settings, minutes, title, now }
+ */
+function room(json) {
+  const { records, settings, minutes, title = '', now } = JSON.parse(json);
+  const data = { settings };
+  for (const name of COLLECTIONS) data[name] = records[name] || [];
+  return JSON.stringify(planRoom({
+    tasks: data.tasks,
+    tags: data.tags,
+    dependencies: data.dependencies,
+    settings: data.settings,
+    live: {
+      sessions: data.work_sessions,
+      events: data.day_events,
+      mealSlots: data.meal_slots,
+      breakPool: settings.break_pool,
+      handled: data.occurrences.map(o => o.id)
+    },
+    now,
+    minutes,
+    title
+  }));
+}
+
+globalThis.cronograma = { run, defaults, sync, room };

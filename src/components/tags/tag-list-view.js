@@ -256,11 +256,12 @@ export class CronoTagListView extends LitElement {
     appState.perform(resumeTag(appState.liveState(), tag.id, new Date().toISOString()));
   }
 
-  /** "Paused", with when it comes back; tapping it on the tag that was paused changes the date. */
-  _renderPaused(tag, cover) {
+  /** "Paused", with when it comes back; tapping it on a tag paused on its own changes the date. */
+  _renderPaused(tag, cover, ownPause) {
     if (!cover) return '';
-    const back = cover.until ? ` · back ${new Date(cover.until).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}` : '';
-    return cover.by === tag.id
+    const until = ownPause ? tag.paused_until : cover.until;
+    const back = until ? ` · back ${new Date(until).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}` : '';
+    return ownPause
       ? html`<button type="button" class="crono-btn crono-btn-secondary crono-btn-sm" title="Change the resume date" @click=${e => this._onPauseClick(e, tag)}>Paused${back}</button>`
       : html`<span class="level-badge">Paused${back}</span>`;
   }
@@ -314,7 +315,7 @@ export class CronoTagListView extends LitElement {
           </div>
 
           <div class="tag-actions">
-            ${this._renderPaused(tag, cover)}
+            ${this._renderPaused(tag, cover, ownPause)}
             <button
               type="button"
               class="crono-btn crono-btn-icon"

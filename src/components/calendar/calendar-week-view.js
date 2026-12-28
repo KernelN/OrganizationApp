@@ -265,8 +265,7 @@ export class CronoCalendarWeekView extends LitElement {
           const isToday = wd.dateStr === todayStr;
           const rawDayBlocks = this.blocks.filter((b) => {
             if (!b.start) return false;
-            const bDateStr = formatDateISO(new Date(b.start));
-            return bDateStr === wd.dateStr || b.start.startsWith(wd.dateStr);
+            return formatDateISO(new Date(b.start)) === wd.dateStr;
           });
           const dayBlocks = mergeContiguousBlocks(rawDayBlocks);
 

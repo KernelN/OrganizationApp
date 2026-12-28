@@ -52,6 +52,8 @@ fun DayScreen(view: View, busy: Boolean, onEdit: (String) -> Unit) {
                     if (day == 0 && !block.current && !block.locked) FilledTonalButton(onClick = { press("startTask", block.args()) }, enabled = !busy) { Text("Start now") }
                     if (!block.locked) FilledTonalButton(onClick = { press("notToday", block.args()) }, enabled = !busy) { Text("Not doing this") }
                     FilledTonalButton(onClick = { chosen = null; onEdit(block.taskId) }) { Text("Edit") }
+                } else if (block.isBooking) {
+                    Button(onClick = { press("cancelEvent", block.args()) }, enabled = !busy) { Text("Cancel booking") }
                 } else if (block.eventId.isNotEmpty()) {
                     Button(onClick = { press("adjustEvent", JSONObject().put("event_id", block.eventId).put("minutes", 0)) }, enabled = !busy) { Text("Finish early") }
                 } else if (block.kind == "meal" && day == 0) {

@@ -142,7 +142,10 @@ export class CronoTaskListView extends LitElement {
             @change=${(e) => (this.selectedTagFilter = e.target.value)}
           >
             <option value="">All Tags</option>
-            ${tags.filter(tg => !tg.archived).map((tg) => html`<option value=${tg.id}>${tg.name}</option>`)}
+            ${tags
+              .filter(tg => !tg.archived)
+              .sort((a, b) => pause.tags.has(a.id) - pause.tags.has(b.id))
+              .map((tg) => html`<option value=${tg.id}>${tg.name}${pause.tags.has(tg.id) ? ' (Paused)' : ''}</option>`)}
           </select>
 
           <select
