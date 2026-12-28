@@ -1,6 +1,7 @@
-import { generateTimeSlots, formatDateISO, parseHHMMToMins, getDayName } from '../utils/date-utils.js';
+import { generateTimeSlots, formatDateISO, parseHHMMToMins, getDayName, diffHours, parseISOToLocalDate } from '../utils/date-utils.js';
+import { buildDependencyGraph, hasHardDependency } from './dependency-resolver.js';
 import { computeAlertLevel, computeSlack } from './alert-evaluator.js';
-import { expandManualWindows, generateAutoWindows, subtractTimeWindows } from './tag-window-expander.js';
+import { expandManualWindows, generateAutoWindows, subtractTimeWindows, sliceChunks, formatMinsToHHMM } from './tag-window-expander.js';
 import { takeFirstN, findFirstContiguousBlock, markSlotsOccupied } from './slot-allocator.js';
 import { processRecurrence } from './recurrence-engine.js';
 import { planReserves, creditedMs, runningSession, lightDay, extraWorkMinutes } from './live-day.js';
@@ -248,11 +249,14 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
     if (block.is_current && block.item_key) recordTaskEnd(block.item_key, new Date(block.end).getTime());
   }
 
-  // ── PHASE 2: Compute Tag Time Windows (Hierarchical) ──
+  // ── PHASE 2: Compute Tag Time Windows (Hierarchical & Multi-Tag Budgeting) ──
   const tagWindowMap = {};
   const tagWindowsComputedList = [];
-  const globalDayCursors = {};
-  const subtagDayCursors = {};
+  const parentUnreservedMap = {};
+
+  for (const tag of tags) {
+    tagWindowMap[tag.id] = {};
+  }
 
   const tagById = new Map();
   for (const tg of tags) {
@@ -291,83 +295,540 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
     return list;
   };
 
-  // Sort tags by hierarchy depth, and manual before auto within same depth
-  const sortedTags = [...tags].sort((a, b) => {
-    const depthDiff = getDepth(a.id) - getDepth(b.id);
-    if (depthDiff !== 0) return depthDiff;
-    if (a.time_window_mode === 'manual' && b.time_window_mode !== 'manual') return -1;
-    if (a.time_window_mode !== 'manual' && b.time_window_mode === 'manual') return 1;
-    return 0;
-  });
+  const childTags = new Map();
+  for (const tg of tags) {
+    if (!tg.parent_tag_id) continue;
+    if (!childTags.has(tg.parent_tag_id)) childTags.set(tg.parent_tag_id, []);
+    childTags.get(tg.parent_tag_id).push(tg);
+  }
+  const getChildTags = (parentId) => childTags.get(parentId) || [];
 
-  // Process all tags in topological hierarchy order
-  for (const tag of sortedTags) {
+  // 1. Gather all top-level manual tag windows (like Gym) so auto tags seamlessly flow around them
+  const topLevelManualWindowsMap = {};
+  for (const tag of tags) {
+    if (!tag.parent_tag_id && tag.time_window_mode === 'manual') {
+      tagWindowMap[tag.id] = expandManualWindows(tag.time_windows || {}, now, horizon);
+      for (const [dateStr, winList] of Object.entries(tagWindowMap[tag.id])) {
+        if (!topLevelManualWindowsMap[dateStr]) topLevelManualWindowsMap[dateStr] = [];
+        topLevelManualWindowsMap[dateStr].push(...winList);
+      }
+    }
+  }
+
+  // 2. Multi-Tag Daily Budgeting for Root Auto Tags
+  // The work to make windows for: what is left of each one-off task, and each routine repeat
+  const demandItems = [];
+  for (const t of tasks) {
+    if (t.status !== 'active' || t.manual_schedule || t.recurrence) continue;
+    const left = (t.duration_hours || 0) - creditedMs(sessions, t.id) / 3600000;
+    if (left > 0.001) demandItems.push({ ...t, duration_hours: left });
+  }
+  for (const instance of recurringInstances) {
+    const left = (instance.duration_hours || 0) - creditedMs(sessions, instance.id) / 3600000;
+    if (left > 0.001) demandItems.push({ ...instance, duration_hours: left });
+  }
+
+  // Whether a day's window can serve an item. A repeat wants its own day, or any day
+  // of its period when its tag does not run on that one.
+  const canServe = (item, dateStr, assignedDays) => {
+    if (item.not_before && dateStr < formatDateISO(item.not_before)) return false;
+    if (!item.is_recurring_instance) return true;
+    const own = parseISOToLocalDate(item.scheduled_occurrence);
+    if (assignedDays.includes((own.getDay() + 6) % 7)) return dateStr === formatDateISO(own);
+    return isInRepeatPeriod(item, dateStr);
+  };
+
+  // Build dependency graph early so it is available during budgeting and queue sorting
+  const depGraph = buildDependencyGraph(dependencies, tasks);
+
+  const effectivePriority = new Map();
+  for (const t of demandItems) {
+    effectivePriority.set(t.id, t.priority ?? 0);
+  }
+
+  // Propagate hard dependencies: if task A depends on task B with a hard dependency,
+  // B inherits A's priority so B (and B's tag) is budgeted first to unblock A
+  let depPropagated = true;
+  while (depPropagated) {
+    depPropagated = false;
+    for (const dep of dependencies) {
+      if (dep.type === 'hard' && effectivePriority.has(dep.task_id) && effectivePriority.has(dep.depends_on_id)) {
+        const parentP = effectivePriority.get(dep.task_id);
+        const childP = effectivePriority.get(dep.depends_on_id);
+        if (parentP > childP) {
+          effectivePriority.set(dep.depends_on_id, parentP);
+          depPropagated = true;
+        }
+      }
+    }
+  }
+
+  // Track remaining task hours across the horizon simulation
+  const remainingTaskHours = {};
+  for (const t of demandItems) {
+    remainingTaskHours[t.id] = t.duration_hours;
+  }
+
+  const rootTags = tags.filter(t => !t.parent_tag_id);
+  const autoRootTags = rootTags.filter(t => t.time_window_mode === 'auto' && t.auto_expand_config);
+
+  const currD = parseISOToLocalDate(now);
+  const endD = parseISOToLocalDate(horizon);
+
+  // Only work under an auto tag shapes windows: once it is all placed, the walk can stop
+  const autoFamilyIds = new Set(autoRootTags.flatMap(r => [r.id, ...getChildTags(r.id).map(c => c.id)]));
+  const autoItems = demandItems.filter(t => (t.tag_ids || []).some(id => autoFamilyIds.has(id)));
+  const hasDemand = () => autoItems.some(t => remainingTaskHours[t.id] > 0.001);
+
+  while (autoRootTags.length > 0 && currD.getTime() <= endD.getTime() && hasDemand()) {
+    const dStr = formatDateISO(currD);
+    const dayIdx = (currD.getDay() + 6) % 7; // 0=Mon ... 6=Sun
+
+    let availChunks = [];
+    for (const slot of slotsByDate.get(dStr) || []) {
+      if (slot.occupied || slot.is_break) continue;
+      const last = availChunks[availChunks.length - 1];
+      if (last && parseHHMMToMins(last.end) === slot.startMins) last.end = formatMinsToHHMM(slot.endMins);
+      else availChunks.push({ start: formatMinsToHHMM(slot.startMins), end: formatMinsToHHMM(slot.endMins) });
+    }
+    if (topLevelManualWindowsMap[dStr]) {
+      availChunks = subtractTimeWindows(availChunks, topLevelManualWindowsMap[dStr]);
+    }
+
+    const dayCap = availChunks.reduce((sum, c) => {
+      return sum + diffHours(`2000-01-01T${c.start}:00Z`, `2000-01-01T${c.end}:00Z`);
+    }, 0);
+
+    if (dayCap > 0 && autoRootTags.length > 0) {
+      const todays = demandItems.filter(item => {
+        const tag = (item.tag_ids || []).map(id => tagById.get(id)).find(tg => tg?.auto_expand_config);
+        return canServe(item, dStr, tag?.auto_expand_config.assigned_days || [0, 1, 2, 3, 4]);
+      });
+
+      const eligibleRoots = autoRootTags.filter(t => {
+        const assigned = t.auto_expand_config.assigned_days || [0, 1, 2, 3, 4];
+        if (!assigned.includes(dayIdx)) return false;
+        if (t.start_date && parseISOToLocalDate(t.start_date) > currD) return false;
+        if (t.deadline && parseISOToLocalDate(t.deadline) < currD) return false;
+        return true;
+      });
+
+      const rootMinAllocations = {};
+      for (const rTag of eligibleRoots) {
+        const children = getChildTags(rTag.id);
+        const extendChildren = children.filter(c => c.subtag_allocation_mode === 'extend');
+        const carveChildren = children.filter(c => c.subtag_allocation_mode !== 'extend');
+
+        const rootAndCarveTagIds = new Set([rTag.id, ...carveChildren.map(c => c.id)]);
+        const familyTasks = todays.filter(t =>
+          Array.isArray(t.tag_ids) && t.tag_ids.some(tid => rootAndCarveTagIds.has(tid))
+        );
+        const familyDemand = familyTasks.reduce((sum, t) => sum + (remainingTaskHours[t.id] || 0), 0);
+
+        const rMinDaily = typeof rTag.auto_expand_config.minimum_daily_hours === 'number'
+          ? rTag.auto_expand_config.minimum_daily_hours
+          : 1.0;
+        let trueMin = Math.min(rMinDaily, familyDemand);
+
+        for (const eChild of extendChildren) {
+          if (!eChild.auto_expand_config) continue;
+          const eAssigned = eChild.auto_expand_config.assigned_days || [0, 1, 2, 3, 4];
+          if (!eAssigned.includes(dayIdx)) continue;
+          const eTasks = todays.filter(t =>
+            Array.isArray(t.tag_ids) && t.tag_ids.includes(eChild.id)
+          );
+          const eDemand = eTasks.reduce((sum, t) => sum + (remainingTaskHours[t.id] || 0), 0);
+          const eMin = typeof eChild.auto_expand_config.minimum_daily_hours === 'number'
+            ? eChild.auto_expand_config.minimum_daily_hours
+            : 1.0;
+          trueMin += Math.min(eMin, eDemand);
+        }
+
+        if (slotSizeHours > 0) {
+          trueMin = Math.round(trueMin / slotSizeHours) * slotSizeHours;
+        }
+        rootMinAllocations[rTag.id] = trueMin;
+      }
+
+      const totalMinReq = Object.values(rootMinAllocations).reduce((sum, h) => sum + h, 0);
+
+      const getRootMaxPriority = (rootId) => {
+        const allFamilyTagIds = new Set([rootId, ...getChildTags(rootId).map(c => c.id)]);
+        const famTasks = todays.filter(t =>
+          (remainingTaskHours[t.id] || 0) > 0.001 &&
+          Array.isArray(t.tag_ids) && t.tag_ids.some(tid => allFamilyTagIds.has(tid))
+        );
+        if (famTasks.length === 0) return -1;
+        return Math.max(...famTasks.map(t => effectivePriority.get(t.id) ?? 0));
+      };
+
+      const rootStartPriorities = {};
+      for (const rTag of eligibleRoots) {
+        rootStartPriorities[rTag.id] = getRootMaxPriority(rTag.id);
+      }
+
+      const dailyAllocatedHours = {};
+      for (const rTag of eligibleRoots) {
+        dailyAllocatedHours[rTag.id] = 0;
+      }
+
+      // Helper to check if tagA depends on tagB (hard dependency)
+      const tagDependsOn = (tagAId, tagBId) => {
+        if (tagAId === '__untagged__' || tagBId === '__untagged__') return false;
+        const allA = new Set([tagAId, ...getChildTags(tagAId).map(c => c.id)]);
+        const allB = new Set([tagBId, ...getChildTags(tagBId).map(c => c.id)]);
+        const tasksA = todays.filter(t => Array.isArray(t.tag_ids) && t.tag_ids.some(tid => allA.has(tid)));
+        const tasksB = todays.filter(t => Array.isArray(t.tag_ids) && t.tag_ids.some(tid => allB.has(tid)));
+        for (const tA of tasksA) {
+          for (const tB of tasksB) {
+            if (hasHardDependency(tA, tB, depGraph)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+
+      if (totalMinReq > dayCap) {
+        const sortedRoots = [...eligibleRoots].sort((a, b) => {
+          const pDiff = (rootStartPriorities[b.id] ?? -1) - (rootStartPriorities[a.id] ?? -1);
+          if (pDiff !== 0) return pDiff;
+          if (tagDependsOn(a.id, b.id)) return 1;
+          if (tagDependsOn(b.id, a.id)) return -1;
+          return 0;
+        });
+
+        let remCap = dayCap;
+        for (const rTag of sortedRoots) {
+          const req = rootMinAllocations[rTag.id];
+          if (req > 0 && req <= remCap) {
+            dailyAllocatedHours[rTag.id] = req;
+            remCap -= req;
+          } else {
+            dailyAllocatedHours[rTag.id] = 0;
+          }
+        }
+        if (remCap > 0) {
+          for (const rTag of sortedRoots) {
+            if (dailyAllocatedHours[rTag.id] > 0) {
+              dailyAllocatedHours[rTag.id] += remCap;
+              remCap = 0;
+              break;
+            }
+          }
+        }
+      } else {
+        for (const rTag of eligibleRoots) {
+          dailyAllocatedHours[rTag.id] = rootMinAllocations[rTag.id];
+        }
+        let surplus = dayCap - totalMinReq;
+
+        if (surplus > 0) {
+          const simTodayRemaining = {};
+          for (const t of todays) {
+            simTodayRemaining[t.id] = remainingTaskHours[t.id] || 0;
+          }
+
+          for (const rTag of eligibleRoots) {
+            let budget = dailyAllocatedHours[rTag.id];
+            const allFamilyTagIds = new Set([rTag.id, ...getChildTags(rTag.id).map(c => c.id)]);
+            const famTasks = todays
+              .filter(t => Array.isArray(t.tag_ids) && t.tag_ids.some(tid => allFamilyTagIds.has(tid)))
+              .sort((a, b) => {
+                if (hasHardDependency(a, b, depGraph)) return 1;
+                if (hasHardDependency(b, a, depGraph)) return -1;
+                return (effectivePriority.get(b.id) ?? 0) - (effectivePriority.get(a.id) ?? 0);
+              });
+
+            for (const t of famTasks) {
+              if (budget <= 0.001) break;
+              const hardDeps = (depGraph.get(t.id) || []).filter(d => d.type === 'hard');
+              const hasUnfinishedDep = hardDeps.some(hd => (simTodayRemaining[hd.depends_on_id] || 0) > 0.001);
+              if (hasUnfinishedDep) continue;
+
+              const take = Math.min(simTodayRemaining[t.id], budget);
+              simTodayRemaining[t.id] -= take;
+              budget -= take;
+            }
+          }
+
+          const unallocatedTasks = todays
+            .filter(t => {
+              if (simTodayRemaining[t.id] <= 0.001) return false;
+              const hardDeps = (depGraph.get(t.id) || []).filter(d => d.type === 'hard');
+              const hasUnfinishedDep = hardDeps.some(hd => (simTodayRemaining[hd.depends_on_id] || 0) > 0.001);
+              return !hasUnfinishedDep;
+            })
+            .sort((a, b) => {
+              if (hasHardDependency(a, b, depGraph)) return 1;
+              if (hasHardDependency(b, a, depGraph)) return -1;
+              const pDiff = (effectivePriority.get(b.id) ?? 0) - (effectivePriority.get(a.id) ?? 0);
+              if (pDiff !== 0) return pDiff;
+              return (a.duration_hours || 0) - (b.duration_hours || 0);
+            });
+
+          while (surplus > 0.001 && unallocatedTasks.length > 0) {
+            const nextTask = unallocatedTasks[0];
+            const needed = simTodayRemaining[nextTask.id];
+            const take = Math.min(needed, surplus);
+
+            let ownerRoot = null;
+            if (Array.isArray(nextTask.tag_ids)) {
+              for (const rTag of eligibleRoots) {
+                const allFam = new Set([rTag.id, ...getChildTags(rTag.id).map(c => c.id)]);
+                if (nextTask.tag_ids.some(tid => allFam.has(tid))) {
+                  ownerRoot = rTag;
+                  break;
+                }
+              }
+            }
+
+            if (ownerRoot) {
+              dailyAllocatedHours[ownerRoot.id] = (dailyAllocatedHours[ownerRoot.id] || 0) + take;
+            } else {
+              dailyAllocatedHours['__untagged__'] = (dailyAllocatedHours['__untagged__'] || 0) + take;
+            }
+
+            surplus -= take;
+            simTodayRemaining[nextTask.id] -= take;
+            if (simTodayRemaining[nextTask.id] <= 0.001) {
+              unallocatedTasks.shift();
+            }
+          }
+        }
+      }
+
+      // Deduct total allocated hours from remainingTaskHours for future simulation days
+      for (const [rId, hours] of Object.entries(dailyAllocatedHours)) {
+        if (rId === '__untagged__') continue;
+        let toDeduct = hours;
+        const allFamilyTagIds = new Set([rId, ...getChildTags(rId).map(c => c.id)]);
+        const famTasks = todays
+          .filter(t => Array.isArray(t.tag_ids) && t.tag_ids.some(tid => allFamilyTagIds.has(tid)))
+          .sort((a, b) => {
+            if (hasHardDependency(a, b, depGraph)) return 1;
+            if (hasHardDependency(b, a, depGraph)) return -1;
+            return (effectivePriority.get(b.id) ?? 0) - (effectivePriority.get(a.id) ?? 0);
+          });
+
+        for (const t of famTasks) {
+          if (toDeduct <= 0.001) break;
+          const take = Math.min(remainingTaskHours[t.id] || 0, toDeduct);
+          remainingTaskHours[t.id] -= take;
+          toDeduct -= take;
+        }
+      }
+
+      // Order entities by rootStartPriorities descending (highest priority earliest in morning)
+      // Break ties by hard dependency (if A depends on B, B comes first)
+      const orderedEntities = Object.keys(dailyAllocatedHours)
+        .filter(id => dailyAllocatedHours[id] > 0.001)
+        .sort((a, b) => {
+          const pA = a === '__untagged__' ? 0 : (rootStartPriorities[a] ?? -1);
+          const pB = b === '__untagged__' ? 0 : (rootStartPriorities[b] ?? -1);
+          if (pB !== pA) return pB - pA;
+          if (tagDependsOn(a, b)) return 1;  // a depends on b -> b comes before a
+          if (tagDependsOn(b, a)) return -1; // b depends on a -> a comes before b
+          return 0;
+        });
+
+      // Slice available chunks sequentially
+      const sliceState = { chunkIndex: 0, currentMins: parseHHMMToMins(availChunks[0].start) };
+      for (const entityId of orderedEntities) {
+        const hours = dailyAllocatedHours[entityId];
+        const winSlices = sliceChunks(availChunks, hours, sliceState);
+        if (entityId !== '__untagged__') {
+          tagWindowMap[entityId][dStr] = winSlices;
+        }
+      }
+    }
+
+    currD.setDate(currD.getDate() + 1);
+  }
+
+  // 3. Subtag Hierarchical Carving
+  const sortedSubtags = tags
+    .filter(t => Boolean(t.parent_tag_id))
+    .sort((a, b) => {
+      const depthDiff = getDepth(a.id) - getDepth(b.id);
+      if (depthDiff !== 0) return depthDiff;
+      if (a.time_window_mode === 'manual' && b.time_window_mode !== 'manual') return -1;
+      if (a.time_window_mode !== 'manual' && b.time_window_mode === 'manual') return 1;
+      return 0;
+    });
+
+  const subtagDayCursors = {};
+
+  for (const tag of sortedSubtags) {
     if (!tag.time_window_mode || tag.time_window_mode === 'none') continue;
-
-    const parentWindows = tag.parent_tag_id ? tagWindowMap[tag.parent_tag_id] : null;
-    const activeDayCursors = tag.parent_tag_id
-      ? (subtagDayCursors[tag.parent_tag_id] = subtagDayCursors[tag.parent_tag_id] || {})
-      : globalDayCursors;
+    const parentWindows = tagWindowMap[tag.parent_tag_id] || {};
 
     if (tag.time_window_mode === 'manual') {
       tagWindowMap[tag.id] = expandManualWindows(tag.time_windows || {}, now, horizon, parentWindows);
-      for (const [dateStr, winList] of Object.entries(tagWindowMap[tag.id])) {
-        for (const w of winList) {
-          if (!activeDayCursors[dateStr] || w.end > activeDayCursors[dateStr]) {
-            activeDayCursors[dateStr] = w.end;
-          }
+      if (!parentUnreservedMap[tag.parent_tag_id]) {
+        parentUnreservedMap[tag.parent_tag_id] = {};
+        for (const [d, wList] of Object.entries(parentWindows)) {
+          parentUnreservedMap[tag.parent_tag_id][d] = [...wList];
+        }
+      }
+      for (const [d, wList] of Object.entries(tagWindowMap[tag.id])) {
+        if (parentUnreservedMap[tag.parent_tag_id][d]) {
+          parentUnreservedMap[tag.parent_tag_id][d] = subtractTimeWindows(parentUnreservedMap[tag.parent_tag_id][d], wList);
         }
       }
     } else if (tag.time_window_mode === 'auto' && tag.auto_expand_config) {
-      const tagTasks = tasks.filter(t => Array.isArray(t.tag_ids) && t.tag_ids.includes(tag.id) && t.status === 'active' && !t.manual_schedule);
-      const totalHoursNeeded = tagTasks.reduce((sum, t) => sum + (t.duration_hours || 0), 0);
+      if (!parentUnreservedMap[tag.parent_tag_id]) {
+        parentUnreservedMap[tag.parent_tag_id] = {};
+        for (const [d, wList] of Object.entries(parentWindows)) {
+          parentUnreservedMap[tag.parent_tag_id][d] = [...wList];
+        }
+      }
+
+      const effectiveParent = parentUnreservedMap[tag.parent_tag_id];
+      const subtagCursors = subtagDayCursors[tag.parent_tag_id] = subtagDayCursors[tag.parent_tag_id] || {};
 
       const assignedDays = tag.auto_expand_config.assigned_days || [0, 1, 2, 3, 4];
-      const minDaily = typeof tag.auto_expand_config.minimum_daily_hours === 'number' ? tag.auto_expand_config.minimum_daily_hours : 1.0;
+      const minDaily = typeof tag.auto_expand_config.minimum_daily_hours === 'number'
+        ? tag.auto_expand_config.minimum_daily_hours
+        : 1.0;
       const startDate = tag.start_date && new Date(tag.start_date) > nowObj ? tag.start_date : now;
       const endDate = tag.deadline || horizon;
 
-      // Count assigned active days in range
-      let activeDaysCount = 0;
-      const tempCurr = new Date(startDate);
-      const tempEndMs = new Date(endDate).getTime();
-      while (tempCurr.getTime() <= tempEndMs) {
-        const dayIdx = (tempCurr.getDay() + 6) % 7;
-        if (assignedDays.includes(dayIdx)) activeDaysCount++;
-        tempCurr.setDate(tempCurr.getDate() + 1);
-      }
+      const parentTagObj = tags.find(t => t.id === tag.parent_tag_id);
+      const subTasks = demandItems.filter(t => (t.tag_ids || []).includes(tag.id));
+      const parentTasks = demandItems.filter(t =>
+        parentTagObj && (t.tag_ids || []).includes(parentTagObj.id) && !(t.tag_ids || []).includes(tag.id)
+      );
 
-      const requiredDailyHours = activeDaysCount > 0 && totalHoursNeeded > 0
-        ? Math.max(minDaily, totalHoursNeeded / activeDaysCount)
-        : minDaily;
+      const sortedSubTasks = [...subTasks].sort((a, b) => {
+        if (hasHardDependency(a, b, depGraph)) return 1;
+        if (hasHardDependency(b, a, depGraph)) return -1;
+        if ((b.priority ?? 0) !== (a.priority ?? 0)) return (b.priority ?? 0) - (a.priority ?? 0);
+        return (a.duration_hours || 0) - (b.duration_hours || 0);
+      });
+      const sortedParentTasks = [...parentTasks].sort((a, b) => {
+        if (hasHardDependency(a, b, depGraph)) return 1;
+        if (hasHardDependency(b, a, depGraph)) return -1;
+        if ((b.priority ?? 0) !== (a.priority ?? 0)) return (b.priority ?? 0) - (a.priority ?? 0);
+        return (a.duration_hours || 0) - (b.duration_hours || 0);
+      });
 
-      // If subtag, subtract any sibling manual windows from parent windows
-      let effectiveParent = parentWindows;
-      if (tag.parent_tag_id && parentWindows) {
-        effectiveParent = {};
-        for (const [dateStr, baseWins] of Object.entries(parentWindows)) {
-          const siblingWins = [];
-          for (const s of tags) {
-            if (s.parent_tag_id === tag.parent_tag_id && s.id !== tag.id && s.time_window_mode === 'manual') {
-              if (tagWindowMap[s.id] && tagWindowMap[s.id][dateStr]) {
-                siblingWins.push(...tagWindowMap[s.id][dateStr]);
-              }
+      const subTaskQueue = sortedSubTasks.map(t => ({
+        item: t,
+        priority: t.priority ?? 0,
+        remainingHours: t.duration_hours
+      }));
+      const parentTaskQueue = sortedParentTasks.map(t => ({
+        item: t,
+        priority: t.priority ?? 0,
+        remainingHours: t.duration_hours
+      }));
+
+      const dailyHoursMap = {};
+      const subCurrD = parseISOToLocalDate(startDate);
+      const subEndD = parseISOToLocalDate(endDate);
+
+      while (subCurrD.getTime() <= subEndD.getTime()) {
+        const dIdx = (subCurrD.getDay() + 6) % 7;
+        const dStr = formatDateISO(subCurrD);
+
+        if (!assignedDays.includes(dIdx)) {
+          dailyHoursMap[dStr] = 0;
+          subCurrD.setDate(subCurrD.getDate() + 1);
+          continue;
+        }
+
+        const pChunks = effectiveParent[dStr] || [];
+        const parentAvailHours = pChunks.reduce((sum, c) => {
+          return sum + diffHours(`2000-01-01T${c.start}:00Z`, `2000-01-01T${c.end}:00Z`);
+        }, 0);
+
+        const dayQueue = subTaskQueue.filter(t => canServe(t.item, dStr, assignedDays));
+        const subRemaining = dayQueue.reduce((sum, t) => sum + t.remainingHours, 0);
+
+        if (parentAvailHours <= 0 || subRemaining <= 0) {
+          dailyHoursMap[dStr] = 0;
+          subCurrD.setDate(subCurrD.getDate() + 1);
+          continue;
+        }
+
+        const guaranteedHours = Math.min(minDaily, subRemaining, parentAvailHours);
+
+        let simSubQueue = dayQueue.map(t => ({ ...t }));
+        let simGuaranteedRemaining = guaranteedHours;
+        for (const st of simSubQueue) {
+          if (simGuaranteedRemaining <= 0) break;
+          const deduct = Math.min(st.remainingHours, simGuaranteedRemaining);
+          st.remainingHours -= deduct;
+          simGuaranteedRemaining -= deduct;
+        }
+
+        let extraCarveHours = 0;
+        let remParentCap = parentAvailHours - guaranteedHours;
+        let simParentQueue = parentTaskQueue.filter(t => canServe(t.item, dStr, assignedDays)).map(t => ({ ...t }));
+
+        while (remParentCap > 0.001) {
+          const nextSub = simSubQueue.find(t => t.remainingHours > 0.001);
+          const nextParent = simParentQueue.find(t => t.remainingHours > 0.001);
+
+          if (!nextSub) break;
+
+          if (!nextParent) {
+            const take = Math.min(nextSub.remainingHours, remParentCap);
+            extraCarveHours += take;
+            remParentCap -= take;
+            nextSub.remainingHours -= take;
+          } else {
+            if (nextSub.priority >= nextParent.priority) {
+              const take = Math.min(nextSub.remainingHours, remParentCap);
+              extraCarveHours += take;
+              remParentCap -= take;
+              nextSub.remainingHours -= take;
+            } else {
+              const pTake = Math.min(nextParent.remainingHours, remParentCap);
+              remParentCap -= pTake;
+              nextParent.remainingHours -= pTake;
             }
           }
-          effectiveParent[dateStr] = subtractTimeWindows(baseWins, siblingWins);
         }
+
+        let totalCarve = guaranteedHours + extraCarveHours;
+        if (slotSizeHours > 0) {
+          const slotsCount = Math.ceil(totalCarve / slotSizeHours);
+          totalCarve = slotsCount * slotSizeHours;
+        }
+        totalCarve = Math.min(totalCarve, subRemaining, parentAvailHours);
+
+        dailyHoursMap[dStr] = totalCarve;
+
+        let toDeduct = totalCarve;
+        for (const st of dayQueue) {
+          if (toDeduct <= 0) break;
+          const d = Math.min(st.remainingHours, toDeduct);
+          st.remainingHours -= d;
+          toDeduct -= d;
+        }
+
+        subCurrD.setDate(subCurrD.getDate() + 1);
       }
 
       tagWindowMap[tag.id] = generateAutoWindows(
         assignedDays,
-        requiredDailyHours,
+        dailyHoursMap,
         settings.work_windows || {},
         settings.break_windows || {},
         startDate,
         endDate,
-        activeDayCursors,
-        effectiveParent
+        subtagCursors,
+        effectiveParent,
+        null
       );
+
+      for (const [d, wList] of Object.entries(tagWindowMap[tag.id])) {
+        if (parentUnreservedMap[tag.parent_tag_id][d]) {
+          parentUnreservedMap[tag.parent_tag_id][d] = subtractTimeWindows(parentUnreservedMap[tag.parent_tag_id][d], wList);
+        }
+      }
     }
   }
 
@@ -396,8 +857,11 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
     const tagWindows = tagWindowMap[tag.id];
     if (!tagWindows) continue;
 
-    const ancestorIds = getAncestorIds(tag.id);
-    for (const [dateStr, windowList] of Object.entries(tagWindows)) {
+    for (const [dateStr, fullList] of Object.entries(tagWindows)) {
+      // A parent with carved subtags only reserves what they left
+      const windowList = !tag.parent_tag_id && parentUnreservedMap[tag.id]
+        ? (parentUnreservedMap[tag.id][dateStr] || [])
+        : fullList;
       const daySlots = slotsByDate.get(dateStr);
       if (!daySlots || daySlots.length === 0) continue;
 
@@ -417,13 +881,6 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
             if (!slot.matchingTagIds.has(tag.id)) {
               slot.matchingTagIds.add(tag.id);
               addSlotToTagIndex(tag.id, slot);
-            }
-            for (let ai = 0; ai < ancestorIds.length; ai++) {
-              const aId = ancestorIds[ai];
-              if (!slot.matchingTagIds.has(aId)) {
-                slot.matchingTagIds.add(aId);
-                addSlotToTagIndex(aId, slot);
-              }
             }
           }
         }

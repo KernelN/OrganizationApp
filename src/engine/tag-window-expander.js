@@ -1,9 +1,58 @@
-import { getDayOfWeekIndex, getDayName, formatDateISO, parseHHMMToMins, diffHours, addHours } from '../utils/date-utils.js';
+import { getDayOfWeekIndex, getDayName, formatDateISO, parseISOToLocalDate, parseHHMMToMins, diffHours, addHours } from '../utils/date-utils.js';
 
-function formatMinsToHHMM(mins) {
+export function formatMinsToHHMM(mins) {
   const h = Math.floor(mins / 60);
   const m = mins % 60;
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+/**
+ * Sequentially slices targetHours from available chunks, advancing state cursor.
+ * @param {Array<{start: string, end: string}>} chunks 
+ * @param {number} targetHours 
+ * @param {{chunkIndex: number, currentMins: number}} state 
+ * @returns {Array<{start: string, end: string}>} Sliced window segments
+ */
+export function sliceChunks(chunks, targetHours, state) {
+  if (!Array.isArray(chunks) || chunks.length === 0 || targetHours <= 0) return [];
+  const result = [];
+  let remaining = targetHours;
+
+  while (state.chunkIndex < chunks.length && remaining > 0.0001) {
+    const chunk = chunks[state.chunkIndex];
+    const chunkStartMins = parseHHMMToMins(chunk.start);
+    const chunkEndMins = parseHHMMToMins(chunk.end);
+    const currentStartMins = Math.max(chunkStartMins, state.currentMins);
+
+    if (currentStartMins >= chunkEndMins) {
+      state.chunkIndex++;
+      if (state.chunkIndex < chunks.length) {
+        state.currentMins = parseHHMMToMins(chunks[state.chunkIndex].start);
+      }
+      continue;
+    }
+
+    const availableInChunk = (chunkEndMins - currentStartMins) / 60;
+    const take = Math.min(remaining, availableInChunk);
+    const endMins = currentStartMins + Math.round(take * 60);
+
+    result.push({
+      start: formatMinsToHHMM(currentStartMins),
+      end: formatMinsToHHMM(endMins)
+    });
+
+    remaining -= take;
+    state.currentMins = endMins;
+
+    if (endMins >= chunkEndMins) {
+      state.chunkIndex++;
+      if (state.chunkIndex < chunks.length) {
+        state.currentMins = parseHHMMToMins(chunks[state.chunkIndex].start);
+      }
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -173,12 +222,11 @@ export function expandManualWindows(timeWindows = {}, now, horizon, parentWindow
  * @param {Object} [parentWindowsMap] - Optional map dateStr -> [{start, end}] to carve from
  * @returns {Object} Map date_string -> [{start, end}]
  */
-export function generateAutoWindows(assignedDays = [], requiredDailyHours = 1, workWindows = {}, breakWindows = {}, startDate, endDate, dayCursors = {}, parentWindowsMap = null) {
+export function generateAutoWindows(assignedDays = [], requiredDailyHours = 1, workWindows = {}, breakWindows = {}, startDate, endDate, dayCursors = {}, parentWindowsMap = null, reservedWindowsMap = null) {
   const result = {};
-  const curr = new Date(startDate);
-  const endMs = new Date(endDate).getTime();
+  const curr = parseISOToLocalDate(startDate);
+  const endMs = parseISOToLocalDate(endDate).getTime();
   const isSubtag = Boolean(parentWindowsMap);
-  const requiredDailyMins = Math.round(requiredDailyHours * 60);
 
   // Precompute work chunks per day name once when not a subtag
   const cachedWorkChunks = {};
@@ -197,17 +245,29 @@ export function generateAutoWindows(assignedDays = [], requiredDailyHours = 1, w
       const day = curr.getDate();
       const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 
+      // Hours may be fixed, or given per day
+      const dayHours = typeof requiredDailyHours === 'object' && requiredDailyHours !== null
+        ? (requiredDailyHours[dateStr] ?? 0)
+        : requiredDailyHours;
+      if (dayHours <= 0) {
+        curr.setDate(curr.getDate() + 1);
+        continue;
+      }
+
       let availableChunks = [];
       if (isSubtag) {
         availableChunks = parentWindowsMap[dateStr] || [];
       } else {
         const dayName = getDayName(curr);
         availableChunks = cachedWorkChunks[dayName] || [];
+        if (reservedWindowsMap && reservedWindowsMap[dateStr]) {
+          availableChunks = subtractTimeWindows(availableChunks, reservedWindowsMap[dateStr]);
+        }
       }
 
       if (availableChunks.length > 0) {
         const allocatedWindows = [];
-        let remainingMins = requiredDailyMins;
+        let remainingMins = Math.round(dayHours * 60);
 
         for (let i = 0; i < availableChunks.length; i++) {
           const chunk = availableChunks[i];
