@@ -301,7 +301,24 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
     if (!childTags.has(tg.parent_tag_id)) childTags.set(tg.parent_tag_id, []);
     childTags.get(tg.parent_tag_id).push(tg);
   }
-  const getChildTags = (parentId) => childTags.get(parentId) || [];
+  const descendantCache = new Map();
+  const getDescendantTags = (parentId) => {
+    if (descendantCache.has(parentId)) return descendantCache.get(parentId);
+    const result = [];
+    const visited = new Set([parentId]);
+    const stack = [...(childTags.get(parentId) || [])];
+    while (stack.length > 0) {
+      const child = stack.pop();
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
+      result.push(child);
+      for (const grand of childTags.get(child.id) || []) {
+        stack.push(grand);
+      }
+    }
+    descendantCache.set(parentId, result);
+    return result;
+  };
 
   // 1. Gather all top-level manual tag windows (like Gym) so auto tags seamlessly flow around them
   const topLevelManualWindowsMap = {};
@@ -317,14 +334,22 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
 
   // 2. Multi-Tag Daily Budgeting for Root Auto Tags
   // The work to make windows for: what is left of each one-off task, and each routine repeat
+  const remainingDemandHours = (item) => {
+    let doneMs = creditedMs(sessions, item.id);
+    if (running && running.item_key === item.id) {
+      doneMs += new Date(running.planned_end).getTime() - new Date(running.start).getTime();
+    }
+    return (item.duration_hours || 0) - doneMs / 3600000;
+  };
   const demandItems = [];
   for (const t of tasks) {
     if (t.status !== 'active' || t.manual_schedule || t.recurrence) continue;
-    const left = (t.duration_hours || 0) - creditedMs(sessions, t.id) / 3600000;
+    const left = remainingDemandHours(t);
     if (left > 0.001) demandItems.push({ ...t, duration_hours: left });
   }
   for (const instance of recurringInstances) {
-    const left = (instance.duration_hours || 0) - creditedMs(sessions, instance.id) / 3600000;
+    if (instance.is_recurring_instance && !hasWorkDayInPeriod(instance, settings.work_windows || {})) continue;
+    const left = remainingDemandHours(instance);
     if (left > 0.001) demandItems.push({ ...instance, duration_hours: left });
   }
 
@@ -372,11 +397,11 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
   const rootTags = tags.filter(t => !t.parent_tag_id);
   const autoRootTags = rootTags.filter(t => t.time_window_mode === 'auto' && t.auto_expand_config);
 
-  const currD = parseISOToLocalDate(now);
-  const endD = parseISOToLocalDate(horizon);
+  const currD = parseISOToLocalDate(nowObj);
+  const endD = parseISOToLocalDate(new Date(horizonMs));
 
   // Only work under an auto tag shapes windows: once it is all placed, the walk can stop
-  const autoFamilyIds = new Set(autoRootTags.flatMap(r => [r.id, ...getChildTags(r.id).map(c => c.id)]));
+  const autoFamilyIds = new Set(autoRootTags.flatMap(r => [r.id, ...getDescendantTags(r.id).map(c => c.id)]));
   const autoItems = demandItems.filter(t => (t.tag_ids || []).some(id => autoFamilyIds.has(id)));
   const hasDemand = () => autoItems.some(t => remainingTaskHours[t.id] > 0.001);
 
@@ -415,7 +440,7 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
 
       const rootMinAllocations = {};
       for (const rTag of eligibleRoots) {
-        const children = getChildTags(rTag.id);
+        const children = getDescendantTags(rTag.id);
         const extendChildren = children.filter(c => c.subtag_allocation_mode === 'extend');
         const carveChildren = children.filter(c => c.subtag_allocation_mode !== 'extend');
 
@@ -453,7 +478,7 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
       const totalMinReq = Object.values(rootMinAllocations).reduce((sum, h) => sum + h, 0);
 
       const getRootMaxPriority = (rootId) => {
-        const allFamilyTagIds = new Set([rootId, ...getChildTags(rootId).map(c => c.id)]);
+        const allFamilyTagIds = new Set([rootId, ...getDescendantTags(rootId).map(c => c.id)]);
         const famTasks = todays.filter(t =>
           (remainingTaskHours[t.id] || 0) > 0.001 &&
           Array.isArray(t.tag_ids) && t.tag_ids.some(tid => allFamilyTagIds.has(tid))
@@ -475,8 +500,8 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
       // Helper to check if tagA depends on tagB (hard dependency)
       const tagDependsOn = (tagAId, tagBId) => {
         if (tagAId === '__untagged__' || tagBId === '__untagged__') return false;
-        const allA = new Set([tagAId, ...getChildTags(tagAId).map(c => c.id)]);
-        const allB = new Set([tagBId, ...getChildTags(tagBId).map(c => c.id)]);
+        const allA = new Set([tagAId, ...getDescendantTags(tagAId).map(c => c.id)]);
+        const allB = new Set([tagBId, ...getDescendantTags(tagBId).map(c => c.id)]);
         const tasksA = todays.filter(t => Array.isArray(t.tag_ids) && t.tag_ids.some(tid => allA.has(tid)));
         const tasksB = todays.filter(t => Array.isArray(t.tag_ids) && t.tag_ids.some(tid => allB.has(tid)));
         for (const tA of tasksA) {
@@ -531,7 +556,7 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
 
           for (const rTag of eligibleRoots) {
             let budget = dailyAllocatedHours[rTag.id];
-            const allFamilyTagIds = new Set([rTag.id, ...getChildTags(rTag.id).map(c => c.id)]);
+            const allFamilyTagIds = new Set([rTag.id, ...getDescendantTags(rTag.id).map(c => c.id)]);
             const famTasks = todays
               .filter(t => Array.isArray(t.tag_ids) && t.tag_ids.some(tid => allFamilyTagIds.has(tid)))
               .sort((a, b) => {
@@ -575,7 +600,7 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
             let ownerRoot = null;
             if (Array.isArray(nextTask.tag_ids)) {
               for (const rTag of eligibleRoots) {
-                const allFam = new Set([rTag.id, ...getChildTags(rTag.id).map(c => c.id)]);
+                const allFam = new Set([rTag.id, ...getDescendantTags(rTag.id).map(c => c.id)]);
                 if (nextTask.tag_ids.some(tid => allFam.has(tid))) {
                   ownerRoot = rTag;
                   break;
@@ -602,7 +627,7 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
       for (const [rId, hours] of Object.entries(dailyAllocatedHours)) {
         if (rId === '__untagged__') continue;
         let toDeduct = hours;
-        const allFamilyTagIds = new Set([rId, ...getChildTags(rId).map(c => c.id)]);
+        const allFamilyTagIds = new Set([rId, ...getDescendantTags(rId).map(c => c.id)]);
         const famTasks = todays
           .filter(t => Array.isArray(t.tag_ids) && t.tag_ids.some(tid => allFamilyTagIds.has(tid)))
           .sort((a, b) => {
@@ -691,13 +716,14 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
       const minDaily = typeof tag.auto_expand_config.minimum_daily_hours === 'number'
         ? tag.auto_expand_config.minimum_daily_hours
         : 1.0;
-      const startDate = tag.start_date && new Date(tag.start_date) > nowObj ? tag.start_date : now;
-      const endDate = tag.deadline || horizon;
+      const startDate = tag.start_date && new Date(tag.start_date) > nowObj ? tag.start_date : nowObj;
+      const endDate = tag.deadline || new Date(horizonMs);
 
       const parentTagObj = tags.find(t => t.id === tag.parent_tag_id);
-      const subTasks = demandItems.filter(t => (t.tag_ids || []).includes(tag.id));
+      const subFamilyIds = new Set([tag.id, ...getDescendantTags(tag.id).map(c => c.id)]);
+      const subTasks = demandItems.filter(t => (t.tag_ids || []).some(id => subFamilyIds.has(id)));
       const parentTasks = demandItems.filter(t =>
-        parentTagObj && (t.tag_ids || []).includes(parentTagObj.id) && !(t.tag_ids || []).includes(tag.id)
+        parentTagObj && (t.tag_ids || []).includes(parentTagObj.id) && !(t.tag_ids || []).some(id => subFamilyIds.has(id))
       );
 
       const sortedSubTasks = [...subTasks].sort((a, b) => {
@@ -809,6 +835,15 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
           toDeduct -= d;
         }
 
+        let toDeductParent = Math.max(0, parentAvailHours - totalCarve);
+        const dayParentQueue = parentTaskQueue.filter(t => canServe(t.item, dStr, assignedDays));
+        for (const pt of dayParentQueue) {
+          if (toDeductParent <= 0.001) break;
+          const d = Math.min(pt.remainingHours, toDeductParent);
+          pt.remainingHours -= d;
+          toDeductParent -= d;
+        }
+
         subCurrD.setDate(subCurrD.getDate() + 1);
       }
 
@@ -859,7 +894,7 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
 
     for (const [dateStr, fullList] of Object.entries(tagWindows)) {
       // A parent with carved subtags only reserves what they left
-      const windowList = !tag.parent_tag_id && parentUnreservedMap[tag.id]
+      const windowList = parentUnreservedMap[tag.id]
         ? (parentUnreservedMap[tag.id][dateStr] || [])
         : fullList;
       const daySlots = slotsByDate.get(dateStr);

@@ -314,10 +314,6 @@ export class CronoTaskForm extends LitElement {
     this.alertHours = Math.round(alertTot % 24);
 
     const now = new Date();
-    const formatDt = (d) => {
-      const pad = (n) => String(n).padStart(2, '0');
-      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-    };
 
     this.scheduleMode = task.manual_schedule ? 'manual' : 'auto';
     if (task.manual_schedule) {
@@ -704,7 +700,8 @@ export class CronoTaskForm extends LitElement {
                 max="999"
                 class="crono-input"
                 .value=${live(String(this.durationHours))}
-                @input=${(e) => { this.durationHours = Number(e.target.value); this.requestUpdate(); }}
+                @input=${(e) => { this.durationHours = e.target.value === '' ? '' : Number(e.target.value); this.requestUpdate(); }}
+                @blur=${() => { if (this.durationHours === '') { this.durationHours = 0; this.requestUpdate(); } }}
               />
               <span>hrs</span>
               <input
@@ -713,7 +710,8 @@ export class CronoTaskForm extends LitElement {
                 max="59"
                 class="crono-input"
                 .value=${live(String(this.durationMins))}
-                @input=${(e) => { this.durationMins = Number(e.target.value); this.requestUpdate(); }}
+                @input=${(e) => { this.durationMins = e.target.value === '' ? '' : Number(e.target.value); this.requestUpdate(); }}
+                @blur=${() => { if (this.durationMins === '') { this.durationMins = 0; this.requestUpdate(); } }}
               />
               <span>mins</span>
             </div>
@@ -770,7 +768,7 @@ export class CronoTaskForm extends LitElement {
               </div>
             `}
             <div class="calculated-preview">
-              ⏱ Ends automatically at: <strong>${endTimePreview}</strong> (${this.durationHours}h ${this.durationMins}m duration)
+              ⏱ Ends automatically at: <strong>${endTimePreview}</strong> (${this.durationHours || 0}h ${this.durationMins || 0}m duration)
             </div>
           </div>
         ` : ''}

@@ -2,5 +2,8 @@
 build/
 app/build/
 local.properties
+keystore.properties
+*.jks
+*.keystore
 # Built from the web sources by `npm run build:android`
 app/src/main/assets/

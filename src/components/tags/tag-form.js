@@ -475,7 +475,7 @@ export class CronoTagForm extends LitElement {
                             this.requestUpdate();
                           }}
                         />
-                        <span>➕ Extend besides parent tag (scheduled after/outside parent window)</span>
+                        <span>➕ Extend parent tag (adds to parent window and carves inside it)</span>
                       </label>
                     </div>
                   </div>
@@ -485,10 +485,15 @@ export class CronoTagForm extends LitElement {
                   <label>Minimum Daily Allocation (Hours)</label>
                   <input
                     type="number"
+                    min="0"
                     step="0.5"
                     class="crono-input"
-                    .value=${live(String(this.formData.auto_expand_config?.minimum_daily_hours || 1.0))}
-                    @input=${e => this.formData.auto_expand_config.minimum_daily_hours = Number(e.target.value)}
+                    .value=${live(String(this.formData.auto_expand_config?.minimum_daily_hours ?? 1.0))}
+                    @input=${e => {
+                      if (e.target.value !== '') {
+                        this.formData.auto_expand_config.minimum_daily_hours = Math.max(0, Number(e.target.value));
+                      }
+                    }}
                   />
                 </div>
 

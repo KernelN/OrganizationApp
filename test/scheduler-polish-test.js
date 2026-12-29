@@ -553,6 +553,218 @@ console.log('--- Testing Scheduler Polish & Subtag Features ---');
     `Quick Patch carved only 30 mins (09:00 - 09:30), got ${subtagWindows[0].windows[0].start} - ${subtagWindows[0].windows[0].end}`);
 }
 
+// ── Test 8: Evening now crossing UTC midnight still budgets today ──
+{
+  const eveningNow = new Date(2026, 7, 10, 21, 30, 0).toISOString();
+  const tags = [
+    {
+      id: 'tag_eve',
+      name: 'Evening Focus',
+      color: '#6366F1',
+      time_window_mode: 'auto',
+      parent_tag_id: null,
+      auto_expand_config: {
+        minimum_daily_hours: 1.0,
+        assigned_days: [0, 1, 2, 3, 4]
+      }
+    }
+  ];
+  const tasks = [
+    {
+      id: 'task_eve',
+      title: 'Late Task',
+      tag_ids: ['tag_eve'],
+      duration_hours: 1.0,
+      priority: 5,
+      status: 'active'
+    }
+  ];
+  const settings = {
+    scheduling_horizon_days: 7,
+    slot_granularity_minutes: 15,
+    work_windows: {
+      monday: [{ start: '21:00', end: '23:00' }],
+      tuesday: [{ start: '09:00', end: '17:00' }]
+    }
+  };
+
+  const schedule = computeSchedule(tasks, tags, [], settings, eveningNow);
+  const todayWin = schedule.tag_windows_computed.find(w => w.tag_id === 'tag_eve' && w.date === '2026-08-10');
+  assert(Boolean(todayWin), 'Evening auto tag window is still computed for today');
+  assert(todayWin && todayWin.windows[0].start === '21:30' && todayWin.windows[0].end === '22:30',
+    `Evening window starts at 21:30-22:30, got ${todayWin?.windows[0]?.start} - ${todayWin?.windows[0]?.end}`);
+}
+
+// ── Test 9: Running session is not double-counted in Phase 2 tag budgeting ──
+{
+  const now = new Date(2026, 7, 10, 9, 15, 0).toISOString();
+  const sessionStart = new Date(2026, 7, 10, 9, 0, 0).toISOString();
+  const sessionPlannedEnd = new Date(2026, 7, 10, 10, 0, 0).toISOString();
+  const tags = [
+    {
+      id: 'tag_run',
+      name: 'Deep Work',
+      color: '#3B82F6',
+      time_window_mode: 'auto',
+      parent_tag_id: null,
+      auto_expand_config: {
+        minimum_daily_hours: 1.0,
+        assigned_days: [0, 1, 2, 3, 4]
+      }
+    }
+  ];
+  const tasks = [
+    {
+      id: 'task_running',
+      title: 'Running Task',
+      tag_ids: ['tag_run'],
+      duration_hours: 1.0,
+      priority: 5,
+      status: 'active'
+    }
+  ];
+  const settings = {
+    scheduling_horizon_days: 7,
+    slot_granularity_minutes: 15,
+    work_windows: {
+      monday: [{ start: '09:00', end: '17:00' }]
+    }
+  };
+  const live = {
+    sessions: [
+      {
+        id: 'sess_1',
+        task_id: 'task_running',
+        item_key: 'task_running',
+        start: sessionStart,
+        planned_end: sessionPlannedEnd,
+        end: null,
+        status: 'provisional'
+      }
+    ]
+  };
+
+  const schedule = computeSchedule(tasks, tags, [], settings, now, undefined, live);
+  const ghostWin = schedule.tag_windows_computed.find(w => w.tag_id === 'tag_run' && w.date === '2026-08-10');
+  assert(!ghostWin, 'Running 1h tagged task does not create an extra ghost tag window after it ends');
+}
+
+// ── Test 10: Subtag carving deducts parent tasks across days ──
+{
+  const tags = [
+    {
+      id: 'tag_p_multi',
+      name: 'Parent',
+      color: '#3B82F6',
+      time_window_mode: 'manual',
+      parent_tag_id: null,
+      time_windows: {
+        monday: [{ start: '09:00', end: '11:00' }],
+        tuesday: [{ start: '09:00', end: '11:00' }]
+      }
+    },
+    {
+      id: 'tag_s_multi',
+      name: 'Sub',
+      color: '#10B981',
+      time_window_mode: 'auto',
+      parent_tag_id: 'tag_p_multi',
+      subtag_allocation_mode: 'carve',
+      auto_expand_config: {
+        minimum_daily_hours: 0.5,
+        assigned_days: [0, 1]
+      }
+    }
+  ];
+  const tasks = [
+    {
+      id: 'task_p_high',
+      title: 'Parent Urgent',
+      tag_ids: ['tag_p_multi'],
+      duration_hours: 2.0,
+      priority: 10,
+      status: 'active'
+    },
+    {
+      id: 'task_s_low',
+      title: 'Sub Backlog',
+      tag_ids: ['tag_s_multi'],
+      duration_hours: 3.0,
+      priority: 1,
+      status: 'active'
+    }
+  ];
+  const settings = {
+    scheduling_horizon_days: 7,
+    slot_granularity_minutes: 15,
+    work_windows: {
+      monday: [{ start: '09:00', end: '17:00' }],
+      tuesday: [{ start: '09:00', end: '17:00' }]
+    }
+  };
+
+  const schedule = computeSchedule(tasks, tags, [], settings, new Date(2026, 7, 10, 8, 0, 0).toISOString());
+  const tueSubWin = schedule.tag_windows_computed.find(w => w.tag_id === 'tag_s_multi' && w.date === '2026-08-11');
+  assert(Boolean(tueSubWin), 'Subtag window computed for Tuesday');
+  assert(tueSubWin && tueSubWin.windows[0].start === '09:00' && tueSubWin.windows[0].end === '10:30',
+    `Tuesday subtag carves 1.5h after parent finishes remaining 0.5h, got ${tueSubWin?.windows[0]?.start} - ${tueSubWin?.windows[0]?.end}`);
+}
+
+// ── Test 11: Multi-level subtags (depth 2 grandchild) are budgeted and scheduled ──
+{
+  const tags = [
+    {
+      id: 'tag_root_d',
+      name: 'Root',
+      color: '#3B82F6',
+      time_window_mode: 'auto',
+      parent_tag_id: null,
+      auto_expand_config: { minimum_daily_hours: 2.0, assigned_days: [0, 1, 2, 3, 4] }
+    },
+    {
+      id: 'tag_mid_d',
+      name: 'Mid',
+      color: '#8B5CF6',
+      time_window_mode: 'auto',
+      parent_tag_id: 'tag_root_d',
+      subtag_allocation_mode: 'carve',
+      auto_expand_config: { minimum_daily_hours: 1.0, assigned_days: [0, 1, 2, 3, 4] }
+    },
+    {
+      id: 'tag_grand_d',
+      name: 'Grandchild',
+      color: '#EC4899',
+      time_window_mode: 'auto',
+      parent_tag_id: 'tag_mid_d',
+      subtag_allocation_mode: 'carve',
+      auto_expand_config: { minimum_daily_hours: 1.0, assigned_days: [0, 1, 2, 3, 4] }
+    }
+  ];
+  const tasks = [
+    {
+      id: 'task_grand',
+      title: 'Grandchild Task',
+      tag_ids: ['tag_grand_d'],
+      duration_hours: 1.0,
+      priority: 5,
+      status: 'active'
+    }
+  ];
+  const settings = {
+    scheduling_horizon_days: 7,
+    slot_granularity_minutes: 15,
+    work_windows: {
+      monday: [{ start: '09:00', end: '17:00' }]
+    }
+  };
+
+  const schedule = computeSchedule(tasks, tags, [], settings, new Date(2026, 7, 10, 8, 0, 0).toISOString());
+  const grandWin = schedule.tag_windows_computed.find(w => w.tag_id === 'tag_grand_d' && w.date === '2026-08-10');
+  const grandBlock = schedule.blocks.find(b => b.task_id === 'task_grand');
+  assert(Boolean(grandWin), 'Depth-2 grandchild subtag receives a carved window');
+  assert(Boolean(grandBlock), 'Task assigned to depth-2 grandchild subtag is scheduled');
+}
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) {
   process.exit(1);

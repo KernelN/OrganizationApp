@@ -9,9 +9,13 @@ export function parseISOToLocalDate(date) {
   if (!date) return new Date();
   if (date instanceof Date) return new Date(date.getFullYear(), date.getMonth(), date.getDate());
   if (typeof date === 'string') {
-    const datePart = date.split('T')[0];
-    if (/^\d{4}-\d{2}-\d{2}$/.test(datePart)) {
-      const [y, m, d] = datePart.split('-').map(Number);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      const [y, m, d] = date.split('-').map(Number);
+      return new Date(y, m - 1, d);
+    }
+    // Date-only values saved via new Date('YYYY-MM-DD').toISOString() are UTC midnight
+    if (/^\d{4}-\d{2}-\d{2}T00:00:00(\.000)?Z$/.test(date)) {
+      const [y, m, d] = date.slice(0, 10).split('-').map(Number);
       return new Date(y, m - 1, d);
     }
   }
