@@ -3,6 +3,7 @@ import { sharedStyles } from '../../styles/shared-styles.js';
 import { formatDateISO, parseISOToLocalDate } from '../../utils/date-utils.js';
 import { hexToRgba } from '../../utils/color-utils.js';
 import { mergeContiguousBlocks } from '../../utils/block-utils.js';
+import { modeForDate, NORMAL_MODE_ID, PAUSED_MODE_ID } from '../../engine/modes.js';
 
 const DAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
@@ -61,10 +62,53 @@ export class CronoCalendarMonthView extends LitElement {
         background: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.06);
         box-shadow: inset 0 0 0 2px var(--accent);
       }
+      .day-cell.is-paused {
+        background-image: repeating-linear-gradient(
+          -45deg,
+          rgba(148, 163, 184, 0.08),
+          rgba(148, 163, 184, 0.08) 4px,
+          transparent 4px,
+          transparent 8px
+        );
+      }
       .day-num-header {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 2px;
+      }
+      .day-header-actions {
+        display: flex;
+        align-items: center;
+        gap: 3px;
+      }
+      .pause-day-btn {
+        border: none;
+        background: transparent;
+        color: var(--text-secondary);
+        font-size: 10px;
+        line-height: 1;
+        padding: 1px 3px;
+        border-radius: 3px;
+        cursor: pointer;
+        opacity: 0.45;
+      }
+      .day-cell:hover .pause-day-btn,
+      .day-cell.is-paused .pause-day-btn {
+        opacity: 1;
+      }
+      .pause-day-btn:hover {
+        background: var(--bg-surface);
+        color: var(--text-primary);
+      }
+      .mode-chip {
+        font-size: 9px;
+        font-weight: 600;
+        padding: 1px 4px;
+        border-radius: 3px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .day-num {
         font-size: 11px;
@@ -128,7 +172,9 @@ export class CronoCalendarMonthView extends LitElement {
     blocks: { type: Array },
     tasks: { type: Array },
     tags: { type: Array },
-    tagWindowsComputed: { type: Array }
+    tagWindowsComputed: { type: Array },
+    settings: { type: Object },
+    events: { type: Array }
   };
 
   constructor() {
@@ -138,6 +184,8 @@ export class CronoCalendarMonthView extends LitElement {
     this.tasks = [];
     this.tags = [];
     this.tagWindowsComputed = [];
+    this.settings = {};
+    this.events = [];
   }
 
   firstUpdated() {
@@ -204,13 +252,18 @@ export class CronoCalendarMonthView extends LitElement {
 
   render() {
     const monthDays = this.getMonthDays();
-    const todayStr = formatDateISO(new Date());
+    const nowIso = new Date().toISOString();
+    const todayStr = formatDateISO(nowIso);
 
     return html`
       <div class="month-grid">
         ${DAY_LABELS.map(l => html`<div class="header-cell">${l}</div>`)}
         ${monthDays.map(d => {
           const isToday = d.dateStr === todayStr;
+          const modeInfo = modeForDate(d.dateStr, this.settings || {}, this.events || [], nowIso);
+          const isPaused = modeInfo.mode.id === PAUSED_MODE_ID;
+          const isCustomMode = modeInfo.mode.id !== NORMAL_MODE_ID && !isPaused;
+          const customBg = isCustomMode ? `background: ${hexToRgba(modeInfo.mode.color || '#F59E0B', 0.10)};` : '';
           const rawDayBlocks = this.blocks.filter(b => {
             if (!b.start) return false;
             return formatDateISO(new Date(b.start)) === d.dateStr;
@@ -222,14 +275,32 @@ export class CronoCalendarMonthView extends LitElement {
 
           return html`
             <div
-              class="day-cell ${d.isCurrentMonth ? '' : 'other-month'} ${isToday ? 'is-today' : ''}"
+              class="day-cell ${d.isCurrentMonth ? '' : 'other-month'} ${isToday ? 'is-today' : ''} ${isPaused ? 'is-paused' : ''}"
+              style="${customBg}"
               data-date="${d.dateStr}"
               @click=${() => this.dispatchEvent(new CustomEvent('crono-date-select', { detail: { date: d.dateStr }, bubbles: true, composed: true }))}
             >
               <div class="day-num-header">
                 <span class="day-num">${d.dayNum}</span>
-                ${isToday ? html`<span class="today-chip">Today</span>` : ''}
+                <div class="day-header-actions">
+                  ${isToday ? html`<span class="today-chip">Today</span>` : ''}
+                  <button
+                    type="button"
+                    class="pause-day-btn"
+                    title="${isPaused ? 'Resume day' : 'Pause day'}"
+                    aria-label="${isPaused ? 'Resume' : 'Pause'} ${d.dateStr}"
+                    @click=${(e) => {
+                      e.stopPropagation();
+                      this.dispatchEvent(new CustomEvent('crono-day-pause-toggle', { detail: { date: d.dateStr }, bubbles: true, composed: true }));
+                    }}
+                  >${isPaused ? '▶' : '⏸'}</button>
+                </div>
               </div>
+              ${isPaused || isCustomMode ? html`
+                <div class="mode-chip" style="background:${hexToRgba(modeInfo.mode.color || '#64748B', 0.22)};color:${isPaused ? 'var(--text-secondary)' : modeInfo.mode.color};">
+                  ${modeInfo.mode.icon} ${modeInfo.label}
+                </div>
+              ` : ''}
 
               <!-- Render Tag Windows with Nested Tasks -->
               ${dayTagWindows.map(tw => {

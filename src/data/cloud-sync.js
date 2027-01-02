@@ -104,7 +104,12 @@ function applyRows(snapshot, rows, now) {
 function settle(snapshot, now) {
   const data = {};
   for (const name of COLLECTIONS) data[name] = [];
-  for (const record of Object.values(snapshot.records)) data[record.collection].push(record.data);
+  const settingsObj = {};
+  for (const record of Object.values(snapshot.records)) {
+    if (record.collection === 'settings') settingsObj[record.id] = record.data?.value;
+    data[record.collection].push(record.data);
+  }
+  data.settingsObj = settingsObj;
 
   const puts = [];
   const deletes = [];

@@ -68,6 +68,11 @@ export function validateTask(task) {
       throw new ValidationError('Accumulated count must be a non-negative integer.');
     }
   }
+  if (task.modes !== undefined && task.modes !== null) {
+    if (!Array.isArray(task.modes) || task.modes.some(m => typeof m !== 'string' || !m.trim())) {
+      throw new ValidationError('Task modes must be an array of mode IDs or null.');
+    }
+  }
 }
 
 /**
@@ -96,6 +101,11 @@ export function validateTag(tag, allTags = []) {
   }
   if (tag.subtag_allocation_mode !== undefined && tag.subtag_allocation_mode !== null && !['carve', 'extend'].includes(tag.subtag_allocation_mode)) {
     throw new ValidationError('Tag subtag_allocation_mode must be "carve" or "extend".');
+  }
+  if (tag.modes !== undefined && tag.modes !== null) {
+    if (!Array.isArray(tag.modes) || tag.modes.some(m => typeof m !== 'string' || !m.trim())) {
+      throw new ValidationError('Tag modes must be an array of mode IDs or null.');
+    }
   }
 }
 

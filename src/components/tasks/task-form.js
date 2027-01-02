@@ -9,6 +9,7 @@ import '../shared/color-picker.js';
 import '../shared/time-picker-24h.js';
 import '../shared/datetime-picker.js';
 import { pauseState } from '../../engine/pause.js';
+import { customModes, NORMAL_MODE, NORMAL_MODE_ID, effectiveTaskModes, getModeById } from '../../engine/modes.js';
 
 const DAYS_MAP = [
   { idx: 0, label: 'Mon' },
@@ -267,6 +268,7 @@ export class CronoTaskForm extends LitElement {
       deadline: '',
       splittable: true,
       ignore_breaks: false,
+      modes: null,
       manual_schedule: null,
       recurrence: null
     };
@@ -368,6 +370,7 @@ export class CronoTaskForm extends LitElement {
       deadline: toLocalInput(task.deadline),
       splittable: task.splittable ?? true,
       ignore_breaks: task.ignore_breaks ?? false,
+      modes: Array.isArray(task.modes) && task.modes.length > 0 ? [...task.modes] : null,
       manual_schedule: task.manual_schedule ? { ...task.manual_schedule } : null,
       recurrence: task.recurrence ? { ...task.recurrence } : null
     };
@@ -616,6 +619,51 @@ export class CronoTaskForm extends LitElement {
     });
     this.newLogNote = '';
     this.requestUpdate();
+  }
+
+  _toggleMode(modeId) {
+    const current = Array.isArray(this.formData.modes) ? [...this.formData.modes] : [NORMAL_MODE_ID];
+    const idx = current.indexOf(modeId);
+    if (idx !== -1) {
+      if (current.length === 1) return;
+      current.splice(idx, 1);
+    } else {
+      current.push(modeId);
+    }
+    this.formData = { ...this.formData, modes: current };
+    this.requestUpdate();
+  }
+
+  _renderModePicker() {
+    const customs = customModes(appState.settings);
+    if (customs.length === 0) return '';
+    const assignable = [NORMAL_MODE, ...customs];
+    const inheritedIds = effectiveTaskModes({ tag_ids: this.formData.tag_ids, modes: null }, this.tags || []);
+    const inheritedNames = inheritedIds.map(id => getModeById(id, appState.settings).name).join(', ');
+    const isInherited = !Array.isArray(this.formData.modes) || this.formData.modes.length === 0;
+
+    return html`
+      <div class="form-group">
+        <label>Active in Modes</label>
+        <div class="chip-group">
+          <button
+            type="button"
+            class="chip ${isInherited ? 'selected' : ''}"
+            @click=${() => { this.formData = { ...this.formData, modes: null }; this.requestUpdate(); }}
+          >Inherit (${inheritedNames})</button>
+          ${assignable.map(m => {
+            const selected = !isInherited && this.formData.modes.includes(m.id);
+            return html`
+              <button
+                type="button"
+                class="chip ${selected ? 'selected' : ''}"
+                @click=${() => this._toggleMode(m.id)}
+              >${m.icon} ${m.name}</button>
+            `;
+          })}
+        </div>
+      </div>
+    `;
   }
 
   _onDeleteTask() {
@@ -976,6 +1024,8 @@ export class CronoTaskForm extends LitElement {
             })()}
           </div>
         </div>
+
+        ${this._renderModePicker()}
 
         <!-- Deadline row -->
         <div class="form-group">

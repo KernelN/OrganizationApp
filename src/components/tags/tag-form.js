@@ -5,6 +5,7 @@ import { appState } from '../../state/app-state.js';
 import { getTagDepth, getTagDescendants, validateTagHierarchy } from '../../utils/validators.js';
 import { subtractTimeWindows } from '../../engine/tag-window-expander.js';
 import { formatDuration } from '../../utils/date-utils.js';
+import { customModes, NORMAL_MODE, NORMAL_MODE_ID, effectiveTagModes, getModeById } from '../../engine/modes.js';
 import '../shared/color-picker.js';
 import '../shared/date-picker.js';
 import './tag-time-window-editor.js';
@@ -152,6 +153,7 @@ export class CronoTagForm extends LitElement {
       needs_dedicated_timeslot: false,
       time_window_mode: 'none',
       time_windows: {},
+      modes: null,
       auto_expand_config: {
         minimum_daily_hours: 1.0,
         assigned_days: [0, 1, 2, 3, 4]
@@ -170,6 +172,7 @@ export class CronoTagForm extends LitElement {
       needs_dedicated_timeslot: tag.needs_dedicated_timeslot ?? false,
       time_window_mode: tag.time_window_mode || 'none',
       time_windows: tag.time_windows || {},
+      modes: Array.isArray(tag.modes) && tag.modes.length > 0 ? [...tag.modes] : null,
       auto_expand_config: tag.auto_expand_config || {
         minimum_daily_hours: 1.0,
         assigned_days: [0, 1, 2, 3, 4]
@@ -185,6 +188,53 @@ export class CronoTagForm extends LitElement {
         this._resetForm(this.initialParentId);
       }
     }
+  }
+
+  _toggleMode(modeId) {
+    const current = Array.isArray(this.formData.modes) ? [...this.formData.modes] : [NORMAL_MODE_ID];
+    const idx = current.indexOf(modeId);
+    if (idx !== -1) {
+      if (current.length === 1) return; // keep at least one mode when explicit
+      current.splice(idx, 1);
+    } else {
+      current.push(modeId);
+    }
+    this.formData = { ...this.formData, modes: current };
+    this.requestUpdate();
+  }
+
+  _renderModePicker() {
+    const customs = customModes(appState.settings);
+    if (customs.length === 0) return '';
+    const assignable = [NORMAL_MODE, ...customs];
+    const inheritedIds = this.formData.parent_tag_id
+      ? effectiveTagModes(this.formData.parent_tag_id, appState.tags || [])
+      : [NORMAL_MODE_ID];
+    const inheritedNames = inheritedIds.map(id => getModeById(id, appState.settings).name).join(', ');
+    const isInherited = !Array.isArray(this.formData.modes) || this.formData.modes.length === 0;
+
+    return html`
+      <div class="form-group">
+        <label>Active in Modes</label>
+        <div class="chip-group">
+          <button
+            type="button"
+            class="chip ${isInherited ? 'selected' : ''}"
+            @click=${() => { this.formData = { ...this.formData, modes: null }; this.requestUpdate(); }}
+          >Inherit (${inheritedNames})</button>
+          ${assignable.map(m => {
+            const selected = !isInherited && this.formData.modes.includes(m.id);
+            return html`
+              <button
+                type="button"
+                class="chip ${selected ? 'selected' : ''}"
+                @click=${() => this._toggleMode(m.id)}
+              >${m.icon} ${m.name}</button>
+            `;
+          })}
+        </div>
+      </div>
+    `;
   }
 
   _toggleAssignedDay(dayIdx) {
@@ -529,6 +579,8 @@ export class CronoTagForm extends LitElement {
               `;
             })()
           : ''}
+
+        ${this._renderModePicker()}
 
         <button type="submit" class="crono-btn crono-btn-primary">Save Tag</button>
       </form>

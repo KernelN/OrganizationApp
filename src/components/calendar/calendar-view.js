@@ -2,6 +2,8 @@ import { LitElement, html, css } from 'lit';
 import { sharedStyles } from '../../styles/shared-styles.js';
 import { formatDateISO, parseISOToLocalDate } from '../../utils/date-utils.js';
 import { appState, AppStateController } from '../../state/app-state.js';
+import { modeForDate, PAUSED_MODE_ID, NORMAL_MODE_ID } from '../../engine/modes.js';
+import * as actions from '../../state/live-actions.js';
 import './calendar-day-view.js';
 import './calendar-week-view.js';
 import './calendar-month-view.js';
@@ -107,6 +109,23 @@ export class CronoCalendarView extends LitElement {
     else if (this.mode === 'week') d.setDate(d.getDate() + offset * 7);
     else if (this.mode === 'month') d.setMonth(d.getMonth() + offset);
     this.selectedDate = formatDateISO(d);
+    this._ensureVisibleHorizon();
+  }
+
+  _ensureVisibleHorizon() {
+    const d = parseISOToLocalDate(this.selectedDate);
+    const endOfMonth = new Date(d.getFullYear(), d.getMonth() + 1, 0);
+    appState.ensureHorizon(formatDateISO(endOfMonth));
+  }
+
+  _togglePauseDay(dateStr) {
+    const nowIso = new Date().toISOString();
+    const info = modeForDate(dateStr, appState.settings, appState.events, nowIso);
+    if (info.mode.id === PAUSED_MODE_ID) {
+      appState.perform(actions.unpauseDay(appState.liveState(), dateStr, nowIso));
+    } else {
+      appState.perform(actions.pauseDay(appState.liveState(), dateStr, '', nowIso));
+    }
   }
 
   _goToday() {
@@ -154,6 +173,8 @@ export class CronoCalendarView extends LitElement {
       day: 'numeric',
       year: 'numeric'
     });
+    const selectedModeInfo = modeForDate(this.selectedDate, settings, appState.events, new Date().toISOString());
+    const isSelectedPaused = selectedModeInfo.mode.id === PAUSED_MODE_ID;
 
     return html`
       <div class="toolbar">
@@ -162,6 +183,16 @@ export class CronoCalendarView extends LitElement {
           <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${this._goToday}>Today</button>
           <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._navigate(1)}>▶</button>
           <span class="current-date-title">${formattedHeader}</span>
+          ${selectedModeInfo.mode.id !== NORMAL_MODE_ID ? html`
+            <span style="font-size: 12px; padding: 2px 8px; border-radius: var(--radius-sm); background: var(--bg-secondary); border: 1px solid ${selectedModeInfo.mode.color};">
+              ${selectedModeInfo.mode.icon} ${selectedModeInfo.label}
+            </span>
+          ` : ''}
+          ${this.mode === 'day' ? html`
+            <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._togglePauseDay(this.selectedDate)}>
+              ${isSelectedPaused ? '▶ Resume day' : '⏸ Pause day'}
+            </button>
+          ` : ''}
         </div>
 
         <div class="mode-toggle">
@@ -175,7 +206,7 @@ export class CronoCalendarView extends LitElement {
           >Week</button>
           <button
             class="mode-btn ${this.mode === 'month' ? 'active' : ''}"
-            @click=${() => (this.mode = 'month')}
+            @click=${() => { this.mode = 'month'; this._ensureVisibleHorizon(); }}
           >Month</button>
         </div>
       </div>
@@ -214,10 +245,13 @@ export class CronoCalendarView extends LitElement {
                 .tasks=${tasks}
                 .tags=${tags}
                 .tagWindowsComputed=${tagWindowsComputed}
+                .settings=${settings}
+                .events=${appState.events || []}
                 @crono-date-select=${(e) => {
                   this.selectedDate = e.detail.date;
                   this.mode = 'day';
                 }}
+                @crono-day-pause-toggle=${(e) => this._togglePauseDay(e.detail.date)}
               ></crono-calendar-month-view>
             `}
       </div>

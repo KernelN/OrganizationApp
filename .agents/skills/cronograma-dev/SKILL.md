@@ -311,6 +311,13 @@ The user picks ONE accent hex color. `src/utils/color-utils.js` decomposes it to
 - Repeats inside a pause get `skipped` rows (`pausedRepeats`) before missed repeats are counted and before anything changes what a pause covers: web start-up, `appState` task and tag changes, live pause actions, the phone engine and sync reconciliation.
 - A new screen or widget that lists tasks must leave out, or grey out, `pauseState(...).held`.
 
+### Modes & Paused Days
+
+- Built-in modes are `'normal'` and `'paused'` (`Full Pause`); user custom modes live in `settings.modes`, manual active mode in `settings.active_mode`, and scheduled paused days / mode ranges as `day_events` with `type: 'mode_schedule'` (zero Supabase migration needed).
+- Ask `engine/modes.js` (`modeForDate`, `effectiveTagModes`, `effectiveTaskModes`, `dayWorkWindowsForDate`) for every date/task/tag check.
+- On a paused day (`mode_id === 'paused'`), flexible work gets zero slots, breaks & meals are silenced, non-locked routines are skipped without backlog (`modeSkippedRepeats`, with `reason: 'mode'` so same-day unpause can restore them), and locked fixed appointments stay active.
+- Subtags inherit parent tag modes unless explicitly overridden; tasks inherit the union of their tags' modes unless explicitly overridden (untagged defaults to `['normal']`, except quick-adding an untagged task during a custom mode assigns it to that active mode).
+
 ### Cloud Sync (Supabase)
 
 - `src/data/cloud-sync.js` compares the local database with what was last synced and queues the differences in the `sync_state` store. **Feature code writes through the DAL as usual**; call `appState.debounceSync()` after a save so the edit time is noted at once.

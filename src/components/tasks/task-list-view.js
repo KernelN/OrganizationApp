@@ -9,6 +9,7 @@ import '../shared/confirm-dialog.js';
 import '../shared/change-bar.js';
 import { unlinkDependency } from '../../state/live-actions.js';
 import { pauseState } from '../../engine/pause.js';
+import { inactiveTodayTaskIds } from '../../engine/modes.js';
 
 /**
  * <crono-task-list-view> — Tasks list view with filters, sorting, and editing drawer.
@@ -128,9 +129,12 @@ export class CronoTaskListView extends LitElement {
       tasks.sort((a, b) => new Date(a.deadline || '9999-12-31') - new Date(b.deadline || '9999-12-31'));
     }
 
-    // Held tasks go to the bottom, keeping the chosen order among themselves
-    const pause = pauseState(tags, appState.tasks || [], appState.dependencies, new Date());
-    tasks.sort((a, b) => pause.held.has(a.id) - pause.held.has(b.id));
+    // Held or inactive-today tasks go to the bottom, keeping the chosen order among themselves
+    const nowIso = new Date().toISOString();
+    const pause = pauseState(tags, appState.tasks || [], appState.dependencies, nowIso);
+    const modeInactive = inactiveTodayTaskIds(appState.tasks || [], tags, appState.settings, appState.events, nowIso);
+    const isMuted = id => pause.held.has(id) || modeInactive.has(id);
+    tasks.sort((a, b) => isMuted(a.id) - isMuted(b.id));
     const waitingFor = task => appState.tasks.find(t => t.id === pause.waiting.get(task.id))?.title || '';
 
     return html`
@@ -186,7 +190,7 @@ export class CronoTaskListView extends LitElement {
                 <crono-task-card
                   .task=${task}
                   .tags=${tags}
-                  .paused=${pause.tasks.has(task.id)}
+                  .paused=${pause.tasks.has(task.id) || modeInactive.has(task.id)}
                   .waitingFor=${waitingFor(task)}
                   @crono-task-unlink=${() => appState.perform(unlinkDependency(appState.liveState(), task.id, pause.waiting.get(task.id)))}
                   @crono-task-click=${() => this._openEditDrawer(task)}

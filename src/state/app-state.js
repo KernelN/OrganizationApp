@@ -7,6 +7,7 @@ import { checkMissedOccurrences, formatDateISO } from '../utils/date-utils.js';
 import { activeEvent, diffPlans } from '../engine/live-day.js';
 import { adoptPlannedBlock } from './live-actions.js';
 import { pauseState, pausedRepeats, pausedSessions } from '../engine/pause.js';
+import { modeSkippedRepeats, inactiveTodayTaskIds, defaultMonthHorizonDate, todayModeInfo, NORMAL_MODE_ID, PAUSED_MODE_ID } from '../engine/modes.js';
 import { playChime } from '../utils/chime.js';
 import { cloud } from './cloud.js';
 import { AndroidAdapter, insideAndroid } from '../data/android-adapter.js';
@@ -39,6 +40,7 @@ class AppState {
     this._requestId = 0;
     this._diffAfter = null;
     this._activeEventId = null;
+    this.requestedHorizonDate = null;
 
     this.syncDebounceTimer = null;
     this.isInitialized = false;
@@ -164,6 +166,14 @@ class AppState {
     };
   }
 
+  /** Extends the computed schedule horizon on demand (e.g. when browsing future months). */
+  ensureHorizon(dateStr) {
+    if (!dateStr) return;
+    if (this.requestedHorizonDate && this.requestedHorizonDate >= dateStr) return;
+    this.requestedHorizonDate = dateStr;
+    this.triggerRecompute({ adopt: false });
+  }
+
   /**
    * @param {Object} [options]
    * @param {boolean} [options.repack] - Lay the plan out again instead of keeping blocks in place
@@ -172,6 +182,7 @@ class AppState {
   async triggerRecompute({ repack = false, adopt = true } = {}) {
     if (!this.worker) return;
     if (adopt && !this.embedded) await this._adopt();
+    const nowIso = new Date().toISOString();
     this.worker.postMessage({
       type: 'COMPUTE',
       payload: {
@@ -180,14 +191,15 @@ class AppState {
         tags: this.tags,
         dependencies: this.dependencies,
         settings: this.settings,
-        now: new Date().toISOString(),
+        now: nowIso,
         live: {
           sessions: this.sessions,
           events: this.events,
           mealSlots: this.mealSlots,
           breakPool: this.settings.break_pool,
           handled: this.occurrences.map(o => o.id),
-          previousBlocks: repack ? [] : this.schedule.blocks
+          previousBlocks: repack ? [] : this.schedule.blocks,
+          minHorizonDate: defaultMonthHorizonDate(nowIso, this.requestedHorizonDate)
         }
       }
     });
@@ -246,6 +258,7 @@ class AppState {
     this.tasks = await this.dal.getTasks();
     this.tags = await this.dal.getTags();
     this.dependencies = await this.dal.getDependencies();
+    this.settings = await this.dal.getSettings();
     await this._loadLiveRecords();
     this._activeEventId = activeEvent(this.events, Date.now())?.id || null;
     await this.triggerRecompute({ repack: true, adopt: false });
@@ -286,6 +299,15 @@ class AppState {
     };
     const applied = [];
     for (const op of ops) {
+      if (op.collection === 'settings') {
+        const before = { ...this.settings };
+        if (op.after) {
+          await this.dal.saveRecord('settings', { ...op.after, key: 'user_settings' });
+          this.settings = await this.dal.getSettings();
+        }
+        applied.push({ ...op, store: 'settings', before });
+        continue;
+      }
       const list = this[lists[op.collection]];
       const index = list.findIndex(r => r.id === op.id);
       const before = index === -1 ? null : list[index];
@@ -336,9 +358,14 @@ class AppState {
   async _settlePauses() {
     const now = new Date().toISOString();
     const { held } = pauseState(this.tags, this.tasks, this.dependencies, now);
+    const modeInactive = inactiveTodayTaskIds(this.tasks, this.tags, this.settings, this.events, now);
+    const allHeld = new Set([...held, ...modeInactive]);
+    const tagSkipped = pausedRepeats(this.tasks, this.tags, this.occurrences, now);
+    const modeSkipped = modeSkippedRepeats(this.tasks, this.tags, this.settings, this.events, [...this.occurrences, ...tagSkipped], now);
     await this._write([
-      ...pausedRepeats(this.tasks, this.tags, this.occurrences, now).map(r => ({ collection: 'occurrences', id: r.id, after: r })),
-      ...pausedSessions(this.sessions, held, now).map(s => ({ collection: 'work_sessions', id: s.id, after: s }))
+      ...tagSkipped.map(r => ({ collection: 'occurrences', id: r.id, after: r })),
+      ...modeSkipped.map(r => ({ collection: 'occurrences', id: r.id, after: r })),
+      ...pausedSessions(this.sessions, allHeld, now).map(s => ({ collection: 'work_sessions', id: s.id, after: s }))
     ]);
   }
 
@@ -448,7 +475,15 @@ class AppState {
   /* ── Task Operations ── */
   async createTask(taskData) {
     try {
-      const task = await this.dal.createTask(taskData);
+      const payload = { ...taskData };
+      // Quick-adding an untagged task while in a custom mode assigns it to that active mode
+      if (payload.modes === undefined && (!Array.isArray(payload.tag_ids) || payload.tag_ids.length === 0)) {
+        const { mode } = todayModeInfo(this.settings, this.events, new Date().toISOString());
+        if (mode.id !== NORMAL_MODE_ID && mode.id !== PAUSED_MODE_ID) {
+          payload.modes = [mode.id];
+        }
+      }
+      const task = await this.dal.createTask(payload);
       this.tasks.push(task);
       this.triggerRecompute();
       this.debounceSync();

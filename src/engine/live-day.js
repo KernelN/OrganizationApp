@@ -10,6 +10,7 @@
  *  - meal slot{ id, name, icon, duration_minutes, preferred_time, latest_time, days }
  */
 import { formatDateISO, parseHHMMToMins, parseISOToLocalDate, getDayOfWeekIndex } from '../utils/date-utils.js';
+import { modeForDate, dayWorkWindowsForDate, PAUSED_MODE_ID } from './modes.js';
 
 const MINUTE = 60000;
 const GRID = 15 * MINUTE;
@@ -112,8 +113,10 @@ export function suggestMeal(mealSlots = [], events = [], nowMs) {
  * @param {Array<{startMs:number,endMs:number}>} input.busy - Locked blocks
  * @returns {Array<Object>} Blocks; `listed` is false for far-off days.
  */
-export function planReserves({ nowMs, horizonMs, live = {}, workWindows = {}, busy = [] }) {
+export function planReserves({ nowMs, horizonMs, live = {}, workWindows = {}, settings = null, busy = [] }) {
   const { sessions = [], events = [], mealSlots = [], breakPool = null } = live;
+  const effSettings = settings || { work_windows: workWindows };
+  const nowIso = iso(nowMs);
   const reserves = [];
   const taken = [...busy];
   const add = (block) => {
@@ -155,32 +158,37 @@ export function planReserves({ nowMs, horizonMs, live = {}, workWindows = {}, bu
   }
 
   const day = parseISOToLocalDate(new Date(nowMs));
+  const dayNames = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
   for (let n = 0; atMinutes(day, 0) < horizonMs && n < 800; n++, day.setDate(day.getDate() + 1)) {
     const dateStr = formatDateISO(day);
     const dayIdx = getDayOfWeekIndex(day);
     const listed = n < LISTED_DAYS;
+    const { mode: dayMode } = modeForDate(dateStr, effSettings, events, nowIso);
 
-    for (const meal of mealSlots) {
-      if (!(meal.days || []).includes(dayIdx)) continue;
-      if (events.some(e => e.type === 'meal' && e.meal_slot_id === meal.id && e.date === dateStr)) continue;
+    if (!dayMode.silence_meals) {
+      for (const meal of mealSlots) {
+        if (!(meal.days || []).includes(dayIdx)) continue;
+        if (events.some(e => e.type === 'meal' && e.meal_slot_id === meal.id && e.date === dateStr)) continue;
 
-      const length = meal.duration_minutes * MINUTE;
-      const latest = atMinutes(day, parseHHMMToMins(meal.latest_time || meal.preferred_time));
-      let start = atMinutes(day, parseHHMMToMins(meal.preferred_time));
-      if (start < nowMs) start = Math.ceil(nowMs / GRID) * GRID;
-      // Move past anything already there, but never beyond the latest start
-      let clash = overlaps(start, start + length);
-      while (clash && start <= latest) {
-        start = Math.ceil(clash.endMs / GRID) * GRID;
-        clash = overlaps(start, start + length);
+        const length = meal.duration_minutes * MINUTE;
+        const latest = atMinutes(day, parseHHMMToMins(meal.latest_time || meal.preferred_time));
+        let start = atMinutes(day, parseHHMMToMins(meal.preferred_time));
+        if (start < nowMs) start = Math.ceil(nowMs / GRID) * GRID;
+        // Move past anything already there, but never beyond the latest start
+        let clash = overlaps(start, start + length);
+        while (clash && start <= latest) {
+          start = Math.ceil(clash.endMs / GRID) * GRID;
+          clash = overlaps(start, start + length);
+        }
+        if (start > latest) continue;
+        add({ id: `meal:${meal.id}:${dateStr}`, kind: 'meal', title: meal.name, icon: meal.icon, meal_slot_id: meal.id, start: iso(start), end: iso(start + length), listed });
       }
-      if (start > latest) continue;
-      add({ id: `meal:${meal.id}:${dateStr}`, kind: 'meal', title: meal.name, icon: meal.icon, meal_slot_id: meal.id, start: iso(start), end: iso(start + length), listed });
     }
 
+    if (dayMode.silence_breaks) continue;
     if (dateStr === today && light?.closed) continue;
     if (!breakPool || !breakPool.typical_minutes || !(breakPool.days || []).includes(dayIdx)) continue;
-    const windows = (workWindows[['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'][dayIdx]] || [])
+    const windows = dayWorkWindowsForDate(dateStr, dayNames[dayIdx], effSettings, events, nowIso)
       .map(w => ({ start: parseHHMMToMins(w.start), end: parseHHMMToMins(w.end) }))
       .sort((a, b) => a.start - b.start);
     if (windows.length === 0) continue;
@@ -271,10 +279,12 @@ export function diffPlans(previousBlocks = [], nextBlocks = [], now) {
  * @param {Object} live - { sessions, events }
  * @param {Date|string} now
  */
-export function describeNow(schedule, live = {}, now) {
+export function describeNow(schedule, live = {}, now, settings = null) {
   const { sessions = [], events = [] } = live;
   const nowMs = ms(now);
   const today = formatDateISO(new Date(nowMs));
+  const modeInfo = modeForDate(today, settings || {}, events, now);
+  const isPausedDay = modeInfo.mode.id === PAUSED_MODE_ID;
   const todays = (schedule.blocks || [])
     .filter(b => formatDateISO(b.start) === today && ms(b.end) > nowMs)
     .sort((a, b) => ms(a.start) - ms(b.start));
@@ -288,7 +298,7 @@ export function describeNow(schedule, live = {}, now) {
 
   const started = sessions.some(s => formatDateISO(s.start) === today)
     || events.some(e => e.date === today && (TIMED_TYPES.includes(e.type) || e.type === 'morning_ack' || e.type === 'fresh_start'));
-  const morning = !started && !current && tasksToday.length > 0 && ms(tasksToday[0].start) > nowMs;
+  const morning = !isPausedDay && !started && !current && tasksToday.length > 0 && ms(tasksToday[0].start) > nowMs;
 
   return {
     morning,
@@ -297,6 +307,8 @@ export function describeNow(schedule, live = {}, now) {
     question: unansweredSession(sessions, nowMs),
     event: activeEvent(events, nowMs),
     light: lightDay(events, today),
-    blocks: todays
+    blocks: todays,
+    mode: modeInfo,
+    isPausedDay
   };
 }

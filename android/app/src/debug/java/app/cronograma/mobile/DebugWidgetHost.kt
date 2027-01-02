@@ -32,6 +32,7 @@ class DebugWidgetHost : Activity() {
                 "small" -> Triple(NowWidgetReceiver::class.java, 200, 130)
                 "day" -> Triple(DayWidgetReceiver::class.java, 340, 290)
                 "todo" -> Triple(TodoWidgetReceiver::class.java, 340, 220)
+                "month" -> Triple(MonthWidgetReceiver::class.java, 340, 380)
                 else -> continue
             }
             val id = host.allocateAppWidgetId()

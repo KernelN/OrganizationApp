@@ -69,6 +69,12 @@
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/todo_widget" />
         </receiver>
+        <receiver android:name=".MonthWidgetReceiver" android:exported="true" android:label="@string/widget_month">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/month_widget" />
+        </receiver>
         <!-- Sheets opened from widgets, over the home screen rather than over the app -->
         <activity
             android:name=".SheetActivity"

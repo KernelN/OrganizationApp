@@ -41,6 +41,60 @@ data class Task(
 }
 data class Tag(val id: String, val name: String, val color: String, val paused: Boolean = false)
 
+data class ModeInfo(val id: String, val name: String, val icon: String, val color: String, val builtin: Boolean)
+
+data class TodayMode(
+    val modeId: String = "normal",
+    val name: String = "Normal",
+    val icon: String = "☀️",
+    val color: String = "#6366F1",
+    val label: String = "Normal",
+    val source: String = "default",
+    val untilDate: String = "",
+    val isPaused: Boolean = false
+)
+
+data class DaySlot(
+    val date: LocalDate,
+    val items: List<Item>,
+    val isPaused: Boolean = false,
+    val modeId: String = "normal",
+    val modeIcon: String = "",
+    val modeLabel: String = ""
+)
+
+data class MonthItem(
+    val taskId: String,
+    val title: String,
+    val color: String,
+    val start: String,
+    val end: String,
+    val locked: Boolean
+)
+
+data class MonthTagGroup(
+    val tagId: String,
+    val name: String,
+    val color: String,
+    val items: List<MonthItem>
+)
+
+data class MonthDay(
+    val date: LocalDate,
+    val modeId: String = "normal",
+    val modeName: String = "Normal",
+    val modeIcon: String = "",
+    val modeColor: String = "#6366F1",
+    val modeLabel: String = "",
+    val isPaused: Boolean = false,
+    val tagGroups: List<MonthTagGroup> = emptyList(),
+    val looseItems: List<MonthItem> = emptyList()
+) {
+    /** Flat list of display chips (tag-colored tasks + loose/fixed tasks) for fit-to-width cells. */
+    val allItems: List<MonthItem>
+        get() = tagGroups.flatMap { it.items } + looseItems
+}
+
 data class RoomOption(val id: String, val title: String, val cost: String, val recommended: Boolean, val action: JSONObject)
 data class RoomItem(val key: String, val taskId: String, val title: String, val minutes: Int, val kind: String, val occurrenceId: String, val cost: String)
 data class RoomPlan(
@@ -74,7 +128,10 @@ data class View(
     val breakUsed: Int? = null,
     val breakTotal: Int = 0,
     val meals: List<Meal> = emptyList(),
-    val days: List<Pair<LocalDate, List<Item>>> = emptyList(),
+    val days: List<DaySlot> = emptyList(),
+    val monthDays: List<MonthDay> = emptyList(),
+    val modes: List<ModeInfo> = emptyList(),
+    val todayMode: TodayMode = TodayMode(),
     val tasks: List<Task> = emptyList(),
     val tags: List<Tag> = emptyList()
 )
@@ -88,9 +145,40 @@ private fun item(o: JSONObject) = Item(
     o.getBoolean("locked"), o.getBoolean("current")
 )
 
+private fun monthItem(o: JSONObject) = MonthItem(
+    taskId = o.optString("task_id"),
+    title = o.optString("title", "Task"),
+    color = o.optString("color", "#6366F1"),
+    start = o.optString("start"),
+    end = o.optString("end"),
+    locked = o.optBoolean("locked")
+)
+
+fun monthDaysOf(arr: JSONArray?): List<MonthDay> = arr?.map { d ->
+    MonthDay(
+        date = LocalDate.parse(d.getString("date")),
+        modeId = d.optString("mode_id", "normal"),
+        modeName = d.optString("mode_name", "Normal"),
+        modeIcon = d.optString("mode_icon"),
+        modeColor = d.optString("mode_color", "#6366F1"),
+        modeLabel = d.optString("mode_label"),
+        isPaused = d.optBoolean("is_paused"),
+        tagGroups = d.optJSONArray("tag_groups")?.map { g ->
+            MonthTagGroup(
+                tagId = g.optString("tag_id"),
+                name = g.optString("name", "Tag"),
+                color = g.optString("color", "#3B82F6"),
+                items = g.optJSONArray("items")?.map(::monthItem).orEmpty()
+            )
+        }.orEmpty(),
+        looseItems = d.optJSONArray("loose_items")?.map(::monthItem).orEmpty()
+    )
+}.orEmpty()
+
 fun viewOf(record: Record?): View {
     val data = record?.json() ?: return View()
     val now = data.getJSONObject("now")
+    val tm = data.optJSONObject("today_mode")
     return View(
         current = now.optJSONObject("current")?.let(::item),
         upcoming = now.getJSONArray("upcoming").map(::item),
@@ -103,7 +191,30 @@ fun viewOf(record: Record?): View {
         breakUsed = now.optJSONObject("breaks")?.getInt("used"),
         breakTotal = now.optJSONObject("breaks")?.getInt("total") ?: 0,
         meals = data.getJSONArray("meals").map { Meal(it.getString("id"), it.getString("name"), it.getString("icon"), it.getInt("minutes"), it.getBoolean("suggested")) },
-        days = data.getJSONArray("days").map { LocalDate.parse(it.getString("date")) to it.getJSONArray("items").map(::item) },
+        days = data.getJSONArray("days").map { d ->
+            DaySlot(
+                date = LocalDate.parse(d.getString("date")),
+                items = d.getJSONArray("items").map(::item),
+                isPaused = d.optBoolean("is_paused"),
+                modeId = d.optString("mode_id", "normal"),
+                modeIcon = d.optString("mode_icon"),
+                modeLabel = d.optString("mode_label")
+            )
+        },
+        monthDays = monthDaysOf(data.optJSONArray("month")),
+        modes = data.optJSONArray("modes")?.map { m ->
+            ModeInfo(m.getString("id"), m.getString("name"), m.optString("icon"), m.optString("color", "#6366F1"), m.optBoolean("builtin"))
+        }.orEmpty(),
+        todayMode = if (tm != null) TodayMode(
+            modeId = tm.optString("mode_id", "normal"),
+            name = tm.optString("name", "Normal"),
+            icon = tm.optString("icon", "☀️"),
+            color = tm.optString("color", "#6366F1"),
+            label = tm.optString("label", "Normal"),
+            source = tm.optString("source", "default"),
+            untilDate = tm.optString("until_date"),
+            isPaused = tm.optBoolean("is_paused")
+        ) else TodayMode(),
         tasks = data.getJSONArray("tasks").map { t ->
             val tagIds = t.getJSONArray("tag_ids")
             Task(

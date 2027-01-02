@@ -6,11 +6,22 @@
  * `repack` is true when the action frees or takes time, so the plan should be
  * laid out again instead of keeping blocks where they were.
  */
-import { advanceRecurrenceOccurrence, occurrenceId, formatDateISO, formatHHMM, parseHHMMToMins, getDayName } from '../utils/date-utils.js';
+import { advanceRecurrenceOccurrence, occurrenceId, formatDateISO, formatHHMM, parseHHMMToMins, getDayName, parseISOToLocalDate } from '../utils/date-utils.js';
 import { runningSession, activeEvent, lightDay, creditedMs } from '../engine/live-day.js';
 import { generateULID } from '../utils/ulid.js';
 import { catchupId } from '../engine/routine-state.js';
 import { pauseState, pausedRepeats, pausedSessions, subtree, pauseImpact, isOwnPaused } from '../engine/pause.js';
+import {
+  NORMAL_MODE_ID,
+  PAUSED_MODE_ID,
+  getModeById,
+  modeForDate,
+  modeSchedulesOn,
+  scheduleRangeOf,
+  isTaskActiveInMode,
+  modeSkippedRepeats,
+  inactiveTodayTaskIds
+} from '../engine/modes.js';
 
 const MINUTE = 60000;
 const ms = value => new Date(value).getTime();
@@ -100,8 +111,10 @@ export function adoptPlannedBlock(state, now) {
   if (seen) return null;
   const task = state.tasks.find(t => t.id === block.task_id);
   if (!task || task.status !== 'active') return null;
-  // A saved plan may still hold a task paused since
+  // A saved plan may still hold a task paused since, or inactive in today's mode
   if (pauseState(state.tags, state.tasks, state.dependencies, now).held.has(task.id)) return null;
+  const { mode: todayMode } = modeForDate(formatDateISO(now), state.settings || {}, state.events || [], now);
+  if (!isTaskActiveInMode(task, todayMode.id, state.tags)) return null;
   const session = { ...newSession(block, block.start, block.end), id: `plan:${block.item_key}:${iso(block.start)}` };
   return { label: 'Started', ops: [sessionOp(session)], repack: false };
 }
@@ -461,4 +474,203 @@ export function moveDeadline(state, taskId, now) {
   const base = new Date(Math.max(old.getTime(), ms(now)));
   const next = new Date(base.getFullYear(), base.getMonth(), base.getDate() + 1, old.getHours(), old.getMinutes(), old.getSeconds());
   return { label: 'Deadline moved', ops: [taskOp(task, { deadline: iso(next) }, now)], repack: true };
+}
+
+/* ── Paused Days & Modes ── */
+
+function shiftDateISO(dateStr, deltaDays) {
+  const d = parseISOToLocalDate(dateStr);
+  d.setDate(d.getDate() + deltaDays);
+  return formatDateISO(d);
+}
+
+function dayStartIso(dateStr) {
+  const d = parseISOToLocalDate(dateStr);
+  d.setHours(0, 0, 0, 0);
+  return d.toISOString();
+}
+
+function dayEndIso(dateStr) {
+  const d = parseISOToLocalDate(dateStr);
+  d.setHours(23, 59, 59, 999);
+  return d.toISOString();
+}
+
+const settingsOp = (settings) => ({ collection: 'settings', id: settings.key || 'user_settings', after: settings });
+
+const modeOwedRows = (state, now) => modeSkippedRepeats(
+  state.tasks, state.tags, state.settings || {}, state.events || [], state.occurrences || [], now
+).map(r => rowOp('occurrences', r));
+
+/** Removes today's mode-generated skipped rows for tasks that are active again in `nextModeId`. */
+function restoreTodayModeSkips(state, nextModeId, now) {
+  const today = formatDateISO(now);
+  const ops = [];
+  for (const occ of state.occurrences || []) {
+    if (occ.status !== 'skipped' || occ.reason !== 'mode') continue;
+    const occDate = occ.date || occ.id.split(':')[1]?.slice(0, 10);
+    if (occDate !== today) continue;
+    const task = state.tasks.find(t => t.id === occ.task_id);
+    if (task && isTaskActiveInMode(task, nextModeId, state.tags)) {
+      ops.push({ collection: 'occurrences', id: occ.id, after: null });
+    }
+  }
+  return ops;
+}
+
+/**
+ * Pauses a specific date (today or in advance) using the built-in Full Pause mode.
+ * Keeps locked fixed appointments, clears flexible work, silences meals/breaks,
+ * and skips non-locked routines with no backlog.
+ */
+export function pauseDay(state, dateStr, label = '', now = new Date().toISOString()) {
+  if (!dateStr) return null;
+  const today = formatDateISO(now);
+  const title = (label || '').trim() || 'Paused day';
+  const id = `paused_day:${dateStr}`;
+  const event = {
+    id,
+    type: 'mode_schedule',
+    mode_id: PAUSED_MODE_ID,
+    date: dateStr,
+    start_date: dateStr,
+    end_date: dateStr,
+    title,
+    start: dayStartIso(dateStr),
+    end: dayEndIso(dateStr)
+  };
+  const ops = [...modeOwedRows(state, now), eventOp(event)];
+  if (dateStr === today) {
+    ops.push(...stopEverything(state, now), ...dismissUnanswered(state, now));
+    // Record skipped rows for today's non-locked routines so they don't count as missed
+    const nextEvents = [...(state.events || []).filter(e => e.id !== id), event];
+    const skipped = modeSkippedRepeats(state.tasks, state.tags, state.settings || {}, nextEvents, state.occurrences || [], now);
+    for (const r of skipped) {
+      if (!ops.some(o => o.collection === 'occurrences' && o.id === r.id)) ops.push(rowOp('occurrences', r));
+    }
+  }
+  return { label: dateStr === today ? 'Today paused' : `${dateStr} paused`, ops, repack: true };
+}
+
+/**
+ * Unpauses a paused day. If the day sits inside a multi-day paused range, splits
+ * the range around that date. If Full Pause was manually active today, returns to Normal.
+ */
+export function unpauseDay(state, dateStr, now = new Date().toISOString()) {
+  if (!dateStr) return null;
+  const today = formatDateISO(now);
+  const ops = [...modeOwedRows(state, now)];
+  const events = state.events || [];
+  let nextEvents = [...events];
+  let nextSettings = state.settings || {};
+
+  const pausedEvents = modeSchedulesOn(dateStr, events).filter(e => e.mode_id === PAUSED_MODE_ID);
+  for (const e of pausedEvents) {
+    const range = scheduleRangeOf(e);
+    ops.push({ collection: 'day_events', id: e.id, after: null });
+    nextEvents = nextEvents.filter(x => x.id !== e.id);
+    if (range.start < dateStr) {
+      const leftEnd = shiftDateISO(dateStr, -1);
+      const left = { ...e, id: leftEnd === range.start ? `paused_day:${range.start}` : generateULID(), date: range.start, start_date: range.start, end_date: leftEnd, start: dayStartIso(range.start), end: dayEndIso(leftEnd) };
+      ops.push(eventOp(left));
+      nextEvents.push(left);
+    }
+    if (range.end > dateStr) {
+      const rightStart = shiftDateISO(dateStr, 1);
+      const right = { ...e, id: rightStart === range.end ? `paused_day:${rightStart}` : generateULID(), date: rightStart, start_date: rightStart, end_date: range.end, start: dayStartIso(rightStart), end: dayEndIso(range.end) };
+      ops.push(eventOp(right));
+      nextEvents.push(right);
+    }
+  }
+
+  if (nextSettings.active_mode?.mode_id === PAUSED_MODE_ID && dateStr === today) {
+    nextSettings = { ...nextSettings, active_mode: null };
+    ops.push(settingsOp(nextSettings));
+  }
+
+  if (ops.length === 0) return null;
+
+  if (dateStr === today) {
+    const { mode: afterMode } = modeForDate(today, nextSettings, nextEvents, now);
+    ops.push(...restoreTodayModeSkips(state, afterMode.id, now));
+  }
+  return { label: dateStr === today ? 'Today resumed' : `${dateStr} resumed`, ops, repack: true };
+}
+
+/**
+ * Schedules a mode (including Full Pause) across an inclusive [start_date, end_date] range.
+ */
+export function scheduleModeRange(state, { mode_id, start_date, end_date = null, title = '' }, now = new Date().toISOString()) {
+  if (!mode_id || !start_date) return null;
+  const start = start_date;
+  const end = end_date && end_date >= start ? end_date : start;
+  const mode = getModeById(mode_id, state.settings || {});
+  const isSinglePause = mode.id === PAUSED_MODE_ID && start === end;
+  const id = isSinglePause ? `paused_day:${start}` : generateULID();
+  const event = {
+    id,
+    type: 'mode_schedule',
+    mode_id: mode.id,
+    date: start,
+    start_date: start,
+    end_date: end,
+    title: (title || '').trim() || (mode.id === PAUSED_MODE_ID ? 'Paused day' : mode.name),
+    start: dayStartIso(start),
+    end: dayEndIso(end)
+  };
+  const ops = [...modeOwedRows(state, now), eventOp(event)];
+  const today = formatDateISO(now);
+  if (today >= start && today <= end) {
+    const nextEvents = [...(state.events || []).filter(e => e.id !== id), event];
+    const inactive = inactiveTodayTaskIds(state.tasks, state.tags, state.settings || {}, nextEvents, now);
+    ops.push(...pausedSessions(state.sessions, inactive, now).map(sessionOp));
+    if (mode.id === PAUSED_MODE_ID) ops.push(...dismissUnanswered(state, now));
+    const skipped = modeSkippedRepeats(state.tasks, state.tags, state.settings || {}, nextEvents, state.occurrences || [], now);
+    for (const r of skipped) {
+      if (!ops.some(o => o.collection === 'occurrences' && o.id === r.id)) ops.push(rowOp('occurrences', r));
+    }
+  }
+  return { label: `${event.title} scheduled`, ops, repack: true };
+}
+
+/** Removes a scheduled mode range or paused-day event. */
+export function deleteModeSchedule(state, eventId, now = new Date().toISOString()) {
+  const target = (state.events || []).find(e => e.id === eventId && e.type === 'mode_schedule');
+  if (!target) return null;
+  const ops = [...modeOwedRows(state, now), { collection: 'day_events', id: target.id, after: null }];
+  const today = formatDateISO(now);
+  const range = scheduleRangeOf(target);
+  if (range && today >= range.start && today <= range.end) {
+    const nextEvents = (state.events || []).filter(e => e.id !== target.id);
+    const { mode: afterMode } = modeForDate(today, state.settings || {}, nextEvents, now);
+    ops.push(...restoreTodayModeSkips(state, afterMode.id, now));
+  }
+  return { label: 'Schedule removed', ops, repack: true };
+}
+
+/**
+ * Manually activates a mode now (with an optional return-to-Normal date `until_date`).
+ * Passing `mode_id: 'normal'` clears the manual override.
+ */
+export function activateMode(state, { mode_id, until_date = null }, now = new Date().toISOString()) {
+  const mode = getModeById(mode_id, state.settings || {});
+  const ops = [...modeOwedRows(state, now)];
+  const active_mode = mode.id === NORMAL_MODE_ID
+    ? null
+    : { mode_id: mode.id, activated_at: iso(now), until_date: until_date || null };
+  const nextSettings = { ...(state.settings || {}), active_mode };
+  ops.push(settingsOp(nextSettings));
+
+  const today = formatDateISO(now);
+  const { mode: afterMode } = modeForDate(today, nextSettings, state.events || [], now);
+  const inactive = inactiveTodayTaskIds(state.tasks, state.tags, nextSettings, state.events || [], now);
+  ops.push(...pausedSessions(state.sessions, inactive, now).map(sessionOp));
+  if (afterMode.id === PAUSED_MODE_ID) ops.push(...dismissUnanswered(state, now));
+  ops.push(...restoreTodayModeSkips(state, afterMode.id, now));
+
+  const skipped = modeSkippedRepeats(state.tasks, state.tags, nextSettings, state.events || [], state.occurrences || [], now);
+  for (const r of skipped) {
+    if (!ops.some(o => o.collection === 'occurrences' && o.id === r.id)) ops.push(rowOp('occurrences', r));
+  }
+  return { label: mode.id === NORMAL_MODE_ID ? 'Back to Normal' : `${mode.name} mode active`, ops, repack: true };
 }

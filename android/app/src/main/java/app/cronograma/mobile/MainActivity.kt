@@ -34,7 +34,7 @@ import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalTime
 
-private val TABS = listOf("Now" to "⏱️", "Day" to "📅", "Tasks" to "✅", "More" to "⚙️")
+private val TABS = listOf("Now" to "⏱️", "Calendar" to "📅", "Tasks" to "✅", "More" to "⚙️")
 
 val Colors = darkColorScheme(
     primary = Color(0xFF6366F1), onPrimary = Color.White, primaryContainer = Color(0xFF34365E), onPrimaryContainer = Color.White,
@@ -51,6 +51,8 @@ class MainActivity : ComponentActivity() {
     /** The last thing sign-in had to say; stays on screen. */
     private var notice by mutableStateOf("")
     private var tab by mutableIntStateOf(0)
+    private var openDate by mutableStateOf<String?>(null)
+    private var openCalendarMode by mutableStateOf("day")
     private var notificationsAllowed by mutableStateOf(true)
 
     private val askToNotify = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -119,8 +121,15 @@ class MainActivity : ComponentActivity() {
         ) { padding ->
             Box(Modifier.padding(padding).consumeWindowInsets(padding).imePadding()) {
                 when (tab) {
-                    0 -> NowScreen(view, now, busy, onChangeSomething = { tab = 2 }, onWholeDay = { tab = 1 })
-                    1 -> DayScreen(view, busy, onEdit = { editing = it })
+                    0 -> NowScreen(view, now, busy, onChangeSomething = { tab = 2 }, onWholeDay = { openCalendarMode = "day"; tab = 1 })
+                    1 -> DayScreen(
+                        view = view,
+                        busy = busy,
+                        initialMode = openCalendarMode,
+                        jumpDate = openDate,
+                        onConsumedJump = { openDate = null },
+                        onEdit = { editing = it }
+                    )
                     2 -> TasksScreen(view, busy, onEdit = { editing = it })
                     else -> More()
                 }
@@ -183,7 +192,12 @@ class MainActivity : ComponentActivity() {
             Panel {
                 Text("Add to home screen", style = MaterialTheme.typography.titleMedium)
                 Actions {
-                    for ((name, receiver) in listOf("Now" to NowWidgetReceiver::class.java, "Day" to DayWidgetReceiver::class.java, "To-do" to TodoWidgetReceiver::class.java)) {
+                    for ((name, receiver) in listOf(
+                        "Now" to NowWidgetReceiver::class.java,
+                        "Day" to DayWidgetReceiver::class.java,
+                        "Month" to MonthWidgetReceiver::class.java,
+                        "To-do" to TodoWidgetReceiver::class.java
+                    )) {
                         FilledTonalButton(onClick = {
                             lifecycleScope.launch { GlanceAppWidgetManager(applicationContext).requestPinGlanceAppWidget(receiver) }
                         }) { Text("$name widget") }
@@ -274,8 +288,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** The end of a sign-in: the browser or the email link opens the app with a code. */
+    /** The end of a sign-in, or a deep-link from a widget (e.g. Month widget day tap). */
     private fun handle(intent: Intent) {
+        val jump = intent.getStringExtra("open_date")
+        if (!jump.isNullOrEmpty()) {
+            intent.removeExtra("open_date")
+            openDate = jump
+            openCalendarMode = intent.getStringExtra("open_mode") ?: "day"
+            intent.removeExtra("open_mode")
+            tab = 1
+        }
         val address = intent.data?.takeIf { it.scheme == "app.cronograma.mobile" } ?: return
         intent.data = null
         tab = 3

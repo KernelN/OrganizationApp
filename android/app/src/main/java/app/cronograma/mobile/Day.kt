@@ -65,6 +65,27 @@ object Day {
         roomPlanOf(JSONObject(raw))
     }
 
+    /** Computes any calendar month grid (year, 1-based month) on demand without mutating storage. */
+    suspend fun loadMonth(context: Context, year: Int, month: Int, cacheForWidget: Boolean = false): List<MonthDay> = withContext(Dispatchers.IO) {
+        seed(context)
+        val store = Store.get(context)
+        val records = JSONObject()
+        for (name in COLLECTIONS) records.put(name, JSONArray(store.records().all(name).map { it.json() }))
+        val input = JSONObject()
+            .put("records", records)
+            .put("settings", store.records().get("settings", "user_settings")!!.json())
+            .put("year", year)
+            .put("month", month)
+            .put("now", Instant.now().toString())
+        val raw = withEngine(context) { js -> js.evaluate<String>("cronograma.month(${JSONObject.quote(input.toString())})") }
+        val parsed = JSONObject(raw)
+        if (cacheForWidget) {
+            val key = "month_%04d_%02d".format(year, month)
+            store.write(JSONArray().put(record("widget", key, parsed)))
+        }
+        monthDaysOf(parsed.optJSONArray("days"))
+    }
+
     /** Undoes the last change, whether it was made on a screen or, maybe long ago, on a widget. */
     suspend fun undoNow(context: Context) {
         val inMemory = change.value?.undo?.takeIf { it.length() > 0 }

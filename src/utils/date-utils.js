@@ -162,9 +162,10 @@ class TimeSlot {
  * @param {Object} breakWindows - { monday: [{start, end}], ... }
  * @param {number} slotSizeHours - e.g. 0.25 for 15 minutes
  * @param {Object|null} [extraMinutesByDate] - Optional map of YYYY-MM-DD -> extra minutes extending that day's last work window
+ * @param {Function|null} [workWindowsForDate] - Optional (dateStr, dayName) => [{start, end}] override (e.g. paused days & custom modes)
  * @returns {Array<{ start: string, end: string, dayOfWeek: number, duration_hours: number, is_break: boolean, occupied: boolean, tagReserved: boolean }>}
  */
-export function generateTimeSlots(now, horizon, workWindows = {}, breakWindows = {}, slotSizeHours = 0.25, extraMinutesByDate = null) {
+export function generateTimeSlots(now, horizon, workWindows = {}, breakWindows = {}, slotSizeHours = 0.25, extraMinutesByDate = null, workWindowsForDate = null) {
   const slots = [];
   const startLocal = new Date(now);
   const endLocal = new Date(horizon);
@@ -179,15 +180,16 @@ export function generateTimeSlots(now, horizon, workWindows = {}, breakWindows =
     return slots;
   }
 
+  const parseWindowList = (raw) => (raw || [])
+    .map(w => ({ startMins: parseHHMMToMins(w.start), endMins: parseHHMMToMins(w.end) }))
+    .filter(w => w.startMins < w.endMins)
+    .sort((a, b) => a.startMins - b.startMins);
+
   // Pre-parse work and break windows per day name once
   const parsedWork = {};
   const parsedBreaks = {};
   for (const dayName of DAY_NAMES) {
-    const rawWork = workWindows[dayName] || [];
-    parsedWork[dayName] = rawWork
-      .map(w => ({ startMins: parseHHMMToMins(w.start), endMins: parseHHMMToMins(w.end) }))
-      .filter(w => w.startMins < w.endMins)
-      .sort((a, b) => a.startMins - b.startMins);
+    parsedWork[dayName] = parseWindowList(workWindows[dayName]);
 
     const rawBreaks = breakWindows[dayName] || [];
     parsedBreaks[dayName] = rawBreaks
@@ -206,7 +208,9 @@ export function generateTimeSlots(now, horizon, workWindows = {}, breakWindows =
     const dayName = DAY_NAMES[dayIdx];
     const dateStr = `${year}-${String(month + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
     const extraMins = extraMinutesByDate ? (extraMinutesByDate[dateStr] || 0) : 0;
-    let dayWorkWindows = parsedWork[dayName];
+    let dayWorkWindows = workWindowsForDate
+      ? parseWindowList(workWindowsForDate(dateStr, dayName))
+      : parsedWork[dayName];
     if (extraMins > 0) {
       if (dayWorkWindows.length > 0) {
         dayWorkWindows = dayWorkWindows.map((w, idx) => idx === dayWorkWindows.length - 1

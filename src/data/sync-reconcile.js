@@ -6,6 +6,7 @@
 import { detectCycleFromDependencies } from '../engine/dependency-resolver.js';
 import { deriveRoutine } from '../engine/routine-state.js';
 import { pauseState, pausedRepeats, pausedSessions } from '../engine/pause.js';
+import { modeSkippedRepeats, inactiveTodayTaskIds } from '../engine/modes.js';
 
 const order = (...keys) => (a, b) => {
   for (const key of keys) {
@@ -20,7 +21,7 @@ const order = (...keys) => (a, b) => {
  * @param {Object} data - { tasks, dependencies, tags, work_sessions, occurrences }
  * @returns {Array} Changes: { collection, id, data } (data null means delete)
  */
-export function reconcile({ tasks = [], dependencies = [], tags = [], work_sessions = [], occurrences = [] }, now) {
+export function reconcile({ tasks = [], dependencies = [], tags = [], work_sessions = [], day_events = [], occurrences = [], settingsObj = {} }, now) {
   const changes = [];
 
   // Two devices each running something: the later start wins and the earlier one ends there
@@ -54,12 +55,16 @@ export function reconcile({ tasks = [], dependencies = [], tags = [], work_sessi
     }
   }
 
-  // A pause made elsewhere: the repeats it covers were not missed, and work on it ends
-  const skipped = pausedRepeats(tasks, tags, occurrences, now);
+  // A pause (by tag, day off, or mode) made elsewhere: the repeats it covers were not missed, and work on it ends
+  const tagSkipped = pausedRepeats(tasks, tags, occurrences, now);
+  const modeSkipped = modeSkippedRepeats(tasks, tags, settingsObj, day_events, [...occurrences, ...tagSkipped], now);
+  const skipped = [...tagSkipped, ...modeSkipped];
   for (const row of skipped) changes.push({ collection: 'occurrences', id: row.id, data: row });
   const { held } = pauseState(tags, tasks, dependencies, now);
+  const modeInactive = inactiveTodayTaskIds(tasks, tags, settingsObj, day_events, now);
+  const allHeld = new Set([...held, ...modeInactive]);
   const repaired = new Set(changes.filter(c => c.collection === 'work_sessions').map(c => c.id));
-  for (const session of pausedSessions(work_sessions, held, now)) {
+  for (const session of pausedSessions(work_sessions, allHeld, now)) {
     if (!repaired.has(session.id)) changes.push({ collection: 'work_sessions', id: session.id, data: session });
   }
 

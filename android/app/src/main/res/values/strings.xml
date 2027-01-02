@@ -4,4 +4,5 @@
     <string name="widget_now">Cronograma Now</string>
     <string name="widget_day">Cronograma Day</string>
     <string name="widget_todo">Cronograma To-do</string>
+    <string name="widget_month">Cronograma Month</string>
 </resources>

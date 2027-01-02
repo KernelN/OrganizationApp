@@ -5,6 +5,7 @@ import { describeNow, suggestMeal, breakMinutesTaken } from '../../engine/live-d
 import * as actions from '../../state/live-actions.js';
 import { formatDateISO, formatHHMM, formatDuration, parseHHMMToMins, getDayName, getDayOfWeekIndex } from '../../utils/date-utils.js';
 import { pauseState } from '../../engine/pause.js';
+import { inactiveTodayTaskIds, NORMAL_MODE_ID, PAUSED_MODE_ID } from '../../engine/modes.js';
 import { planRoom } from '../../engine/make-room.js';
 
 const LENGTHS = [15, 30, 60, 120];
@@ -607,8 +608,10 @@ export class CronoNowView extends LitElement {
   }
 
   _renderQuickAdd() {
-    const { held } = pauseState(appState.tags, appState.tasks, appState.dependencies, new Date());
-    const inbox = appState.tasks.filter(t => t.status === 'active' && !t.duration_hours && !held.has(t.id));
+    const nowIso = new Date().toISOString();
+    const { held } = pauseState(appState.tags, appState.tasks, appState.dependencies, nowIso);
+    const modeInactive = inactiveTodayTaskIds(appState.tasks, appState.tags, appState.settings, appState.events, nowIso);
+    const inbox = appState.tasks.filter(t => t.status === 'active' && !t.duration_hours && !held.has(t.id) && !modeInactive.has(t.id));
     return html`
       <form class="panel" @submit=${this._quickAdd}>
         <h3>Add something</h3>
@@ -643,21 +646,55 @@ export class CronoNowView extends LitElement {
     `;
   }
 
-  _renderToolbar() {
+  _renderToolbar(view) {
     const now = new Date();
+    const today = formatDateISO(now);
+    const mode = view.mode?.mode;
+    const isPaused = view.isPausedDay;
+    const isCustom = mode && mode.id !== NORMAL_MODE_ID && mode.id !== PAUSED_MODE_ID;
     return html`
       <div class="toolbar">
         <div class="date">
           <span>${now.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}</span>
           <span class="clock">${formatHHMM(now)}</span>
+          ${isPaused || isCustom ? html`
+            <span class="chip" style="padding: 2px 8px; border-radius: var(--radius-sm); background: var(--bg-secondary); border: 1px solid ${mode.color}; font-size: 12px;">
+              ${mode.icon} ${view.mode.label}
+            </span>
+          ` : ''}
         </div>
-        <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._act(actions.startFresh)}>Start fresh from now</button>
+        <div class="row">
+          ${isPaused ? html`
+            <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._act(actions.unpauseDay, today)}>Resume today</button>
+          ` : html`
+            ${isCustom ? html`
+              <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._act(actions.activateMode, { mode_id: NORMAL_MODE_ID })}>Back to Normal</button>
+            ` : ''}
+            <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._act(actions.pauseDay, today, '')}>Pause today</button>
+            <button class="crono-btn crono-btn-secondary crono-btn-sm" @click=${() => this._act(actions.startFresh)}>Start fresh from now</button>
+          `}
+        </div>
+      </div>
+    `;
+  }
+
+  _renderPausedHero(view) {
+    const today = formatDateISO(new Date());
+    const fixed = view.blocks.filter(b => b.is_locked);
+    return html`
+      <div class="panel hero idle">
+        <p class="muted">⏸️ ${view.mode?.label || 'Paused day'}</p>
+        <h2>Today is paused</h2>
+        <p class="muted">Flexible tasks moved around today and routines are skipped without backlog.${fixed.length ? ' Your fixed appointments stay below.' : ''}</p>
+        <div class="actions">
+          <button class="crono-btn crono-btn-primary" @click=${() => this._act(actions.unpauseDay, today)}>Resume today</button>
+        </div>
       </div>
     `;
   }
 
   render() {
-    const view = describeNow(appState.schedule, { sessions: appState.sessions, events: appState.events }, new Date().toISOString());
+    const view = describeNow(appState.schedule, { sessions: appState.sessions, events: appState.events }, new Date().toISOString(), appState.settings);
     const question = view.question && this._task(view.question.task_id) ? view.question : null;
     const focus = this.justOne && view.light && !view.light.closed;
 
@@ -672,20 +709,22 @@ export class CronoNowView extends LitElement {
     }
 
     return html`
-      ${this._renderToolbar()}
+      ${this._renderToolbar(view)}
       <div class="layout">
         <div class="main">
           ${this._renderChange()}
           ${question ? this._renderQuestion(question) : ''}
-          ${view.morning ? this._renderMorning(view) : this._renderCurrent(view)}
-          ${this._renderShortfalls()}
-          ${this._renderLight(view)}
-          ${this._renderDayButtons()}
+          ${view.isPausedDay
+            ? this._renderPausedHero(view)
+            : (view.morning ? this._renderMorning(view) : this._renderCurrent(view))}
+          ${view.isPausedDay ? '' : this._renderShortfalls()}
+          ${view.isPausedDay ? '' : this._renderLight(view)}
+          ${view.isPausedDay ? '' : this._renderDayButtons()}
           ${this._renderUpcoming(view)}
         </div>
         <aside class="side">
           ${this._renderQuickAdd()}
-          ${this._renderPools()}
+          ${view.isPausedDay ? '' : this._renderPools()}
         </aside>
       </div>
     `;

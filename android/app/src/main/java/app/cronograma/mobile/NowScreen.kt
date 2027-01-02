@@ -21,8 +21,13 @@ fun NowScreen(view: View, now: Instant, busy: Boolean, onChangeSomething: () -> 
 
     var chooser by remember { mutableStateOf("") }
     var justOne by remember { mutableStateOf(false) }
+    var modeSheetOpen by remember { mutableStateOf(false) }
     val closed = view.lightClosed == true
     val focus = justOne && view.lightClosed == false
+    val todayMode = view.todayMode
+    val isPausedToday = todayMode.isPaused
+    val isCustomMode = todayMode.modeId != "normal" && !isPausedToday
+    val todayIso = LocalDate.now().toString()
 
     @Composable
     fun Primary(text: String, onClick: () -> Unit) = Button(onClick = onClick, enabled = !busy) { Text(text) }
@@ -110,7 +115,25 @@ fun NowScreen(view: View, now: Instant, busy: Boolean, onChangeSomething: () -> 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("${dayName(LocalDate.now())}, ${clock(now.toString())}", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            if (!focus) TextButton(onClick = { press("startFresh") }, enabled = !busy) { Text("Start fresh from now") }
+            if (!focus && !isPausedToday) TextButton(onClick = { press("startFresh") }, enabled = !busy) { Text("Start fresh") }
+        }
+
+        // Active mode / Pause today strip
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (isPausedToday || isCustomMode) {
+                AssistChip(
+                    onClick = { modeSheetOpen = true },
+                    label = { Text("${todayMode.icon} ${todayMode.label}") }
+                )
+            }
+            if (isPausedToday) {
+                FilledTonalButton(onClick = { press("unpauseDay", JSONObject().put("date", todayIso)) }, enabled = !busy) { Text("Resume today") }
+            } else {
+                OutlinedButton(onClick = { press("pauseDay", JSONObject().put("date", todayIso)) }, enabled = !busy) { Text("⏸ Pause today") }
+                if (view.modes.size > 2 || isCustomMode) {
+                    TextButton(onClick = { modeSheetOpen = true }, enabled = !busy) { Text(if (isCustomMode) "Switch mode" else "Modes") }
+                }
+            }
         }
 
         val question = view.question
@@ -122,63 +145,74 @@ fun NowScreen(view: View, now: Instant, busy: Boolean, onChangeSomething: () -> 
             return@Column
         }
 
-        val morning = view.morning
-        if (morning != null) MorningPanel(morning) else Current(view.current)
-
-        for (late in view.late) Panel {
-            Text("“${late.title}” is due and doesn't fit in the time left.")
-            Actions {
-                if (!late.recurring) Secondary("Do 30 minutes of it") {
-                    press("startTask", JSONObject().put("task_id", late.taskId).put("item_key", late.taskId)
-                        .put("start", Instant.now().toString()).put("end", Instant.now().plusSeconds(1800).toString()))
+        if (isPausedToday) {
+            Panel {
+                Text("⏸️ ${todayMode.label}", color = Muted)
+                Heading("Today is paused")
+                Text("Flexible tasks moved around today and routines are skipped without backlog.", color = Muted)
+                Actions {
+                    Primary("Resume today") { press("unpauseDay", JSONObject().put("date", todayIso)) }
                 }
-                Secondary("Move the deadline a day") { press("moveDeadline", JSONObject().put("task_id", late.taskId)) }
             }
-        }
+        } else {
+            val morning = view.morning
+            if (morning != null) MorningPanel(morning) else Current(view.current)
 
-        if (closed) Panel {
-            Text("That's it for today. The rest is planned for later.")
-            Actions { Secondary("Actually, a bit more") { press("changeFullness", JSONObject().put("direction", 1)) } }
-        } else if (view.lightClosed == false) Actions {
-            Secondary("Just one thing") { justOne = true }
-            Secondary("A bit less") { press("changeFullness", JSONObject().put("direction", -1)) }
-            Secondary("A bit more") { press("changeFullness", JSONObject().put("direction", 1)) }
-            Secondary("That's it for today") { press("closeDay") }
-        }
-
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            @Composable
-            fun DayButton(text: String, onClick: () -> Unit) = FilledTonalButton(
-                onClick = onClick, enabled = !busy, modifier = Modifier.weight(1f).height(64.dp),
-                shape = MaterialTheme.shapes.medium, contentPadding = PaddingValues(4.dp)
-            ) { Text(text, textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
-            DayButton("🍽️ Eat") { chooser = if (chooser == "eat") "" else "eat" }
-            DayButton("☕ Break") { chooser = ""; press("startBreak") }
-            DayButton("📌 Came up") { chooser = if (chooser == "busy") "" else "busy" }
-        }
-
-        if (chooser == "eat") Panel {
-            fun eat(id: String?) {
-                chooser = ""
-                press("startMeal", JSONObject().put("meal_id", id ?: JSONObject.NULL))
-            }
-            Actions {
-                for (meal in view.meals.sortedByDescending { it.suggested }) {
-                    val text = "${meal.icon} ${meal.name}"
-                    if (meal.suggested) Primary("$text, ${duration(meal.minutes)}") { eat(meal.id) } else Secondary(text) { eat(meal.id) }
+            for (late in view.late) Panel {
+                Text("“${late.title}” is due and doesn't fit in the time left.")
+                Actions {
+                    if (!late.recurring) Secondary("Do 30 minutes of it") {
+                        press("startTask", JSONObject().put("task_id", late.taskId).put("item_key", late.taskId)
+                            .put("start", Instant.now().toString()).put("end", Instant.now().plusSeconds(1800).toString()))
+                    }
+                    Secondary("Move the deadline a day") { press("moveDeadline", JSONObject().put("task_id", late.taskId)) }
                 }
-                Secondary("Just something") { eat(null) }
             }
-        }
 
-        if (chooser == "busy") Panel {
-            SomethingCameUpContent(busy) { action, args ->
-                chooser = ""
-                press(action, args)
+            if (closed) Panel {
+                Text("That's it for today. The rest is planned for later.")
+                Actions { Secondary("Actually, a bit more") { press("changeFullness", JSONObject().put("direction", 1)) } }
+            } else if (view.lightClosed == false) Actions {
+                Secondary("Just one thing") { justOne = true }
+                Secondary("A bit less") { press("changeFullness", JSONObject().put("direction", -1)) }
+                Secondary("A bit more") { press("changeFullness", JSONObject().put("direction", 1)) }
+                Secondary("That's it for today") { press("closeDay") }
             }
-        }
 
-        if (view.breakUsed != null) Text("Break time used: ${view.breakUsed} of ${view.breakTotal} min", color = Muted, style = MaterialTheme.typography.bodySmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                @Composable
+                fun DayButton(text: String, onClick: () -> Unit) = FilledTonalButton(
+                    onClick = onClick, enabled = !busy, modifier = Modifier.weight(1f).height(64.dp),
+                    shape = MaterialTheme.shapes.medium, contentPadding = PaddingValues(4.dp)
+                ) { Text(text, textAlign = androidx.compose.ui.text.style.TextAlign.Center) }
+                DayButton("🍽️ Eat") { chooser = if (chooser == "eat") "" else "eat" }
+                DayButton("☕ Break") { chooser = ""; press("startBreak") }
+                DayButton("📌 Came up") { chooser = if (chooser == "busy") "" else "busy" }
+            }
+
+            if (chooser == "eat") Panel {
+                fun eat(id: String?) {
+                    chooser = ""
+                    press("startMeal", JSONObject().put("meal_id", id ?: JSONObject.NULL))
+                }
+                Actions {
+                    for (meal in view.meals.sortedByDescending { it.suggested }) {
+                        val text = "${meal.icon} ${meal.name}"
+                        if (meal.suggested) Primary("$text, ${duration(meal.minutes)}") { eat(meal.id) } else Secondary(text) { eat(meal.id) }
+                    }
+                    Secondary("Just something") { eat(null) }
+                }
+            }
+
+            if (chooser == "busy") Panel {
+                SomethingCameUpContent(busy) { action, args ->
+                    chooser = ""
+                    press(action, args)
+                }
+            }
+
+            if (view.breakUsed != null) Text("Break time used: ${view.breakUsed} of ${view.breakTotal} min", color = Muted, style = MaterialTheme.typography.bodySmall)
+        }
 
         val rest = view.upcoming.take(3)
         if (rest.isNotEmpty()) {
@@ -193,5 +227,28 @@ fun NowScreen(view: View, now: Instant, busy: Boolean, onChangeSomething: () -> 
         }
 
         QuickAdd { title, minutes -> press("addTask", JSONObject().put("title", title).put("minutes", minutes)) }
+    }
+
+    if (modeSheetOpen) {
+        @OptIn(ExperimentalMaterial3Api::class)
+        ModalBottomSheet(onDismissRequest = { modeSheetOpen = false }) {
+            Column(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Switch mode", style = MaterialTheme.typography.titleLarge)
+                Text("Tasks outside the active mode pause cleanly without backlog.", color = Muted)
+                Actions {
+                    for (m in view.modes) {
+                        val active = todayMode.modeId == m.id
+                        if (active) {
+                            Button(onClick = { modeSheetOpen = false }) { Text("${m.icon} ${m.name}") }
+                        } else {
+                            FilledTonalButton(enabled = !busy, onClick = {
+                                modeSheetOpen = false
+                                press("activateMode", JSONObject().put("mode_id", m.id))
+                            }) { Text("${m.icon} ${m.name}") }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

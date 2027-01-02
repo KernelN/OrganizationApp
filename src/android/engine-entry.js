@@ -7,16 +7,27 @@ import { computeSchedule } from '../engine/scheduler.js';
 import { describeNow, diffPlans, suggestMeal, breakMinutesTaken } from '../engine/live-day.js';
 import * as actions from '../state/live-actions.js';
 import { pauseState, pausedRepeats, pausedSessions } from '../engine/pause.js';
+import {
+  allModes,
+  modeForDate,
+  todayModeInfo,
+  modeSkippedRepeats,
+  inactiveTodayTaskIds,
+  defaultMonthHorizonDate,
+  NORMAL_MODE_ID,
+  PAUSED_MODE_ID
+} from '../engine/modes.js';
+import { mergeContiguousBlocks } from '../utils/block-utils.js';
 import { planRoom } from '../engine/make-room.js';
 import { generateULID } from '../utils/ulid.js';
-import { checkMissedOccurrences, formatDateISO, getDayName, getDayOfWeekIndex, parseHHMMToMins } from '../utils/date-utils.js';
+import { checkMissedOccurrences, formatDateISO, getDayName, getDayOfWeekIndex, parseHHMMToMins, parseISOToLocalDate } from '../utils/date-utils.js';
 import { DEFAULT_SETTINGS, DEFAULT_MEAL_SLOTS, buildTask, editTask } from '../data/idb-adapter.js';
 import { phoneSync } from './phone-sync.js';
 
 const COLLECTIONS = ['tasks', 'tags', 'dependencies', 'time_logs', 'work_sessions', 'day_events', 'meal_slots', 'occurrences'];
 const DAYS_SHOWN = 7;
 
-function plan(data, now, previousBlocks) {
+function plan(data, now, previousBlocks, minHorizonDate = null) {
   const settings = data.settings;
   return computeSchedule(data.tasks, data.tags, data.dependencies, settings, now, generateULID, {
     sessions: data.work_sessions,
@@ -24,7 +35,8 @@ function plan(data, now, previousBlocks) {
     mealSlots: data.meal_slots,
     breakPool: settings.break_pool,
     handled: data.occurrences.map(o => o.id),
-    previousBlocks
+    previousBlocks,
+    minHorizonDate: defaultMonthHorizonDate(now, minHorizonDate)
   });
 }
 
@@ -44,6 +56,11 @@ const liveState = (data, blocks) => ({
 function apply(data, ops) {
   const undo = [];
   for (const op of ops) {
+    if (op.collection === 'settings') {
+      undo.unshift({ collection: 'settings', id: op.id, data: { ...data.settings } });
+      if (op.after) data.settings = op.after;
+      continue;
+    }
     const list = data[op.collection];
     const index = list.findIndex(r => r.id === op.id);
     undo.unshift({ collection: op.collection, id: op.id, data: index === -1 ? null : list[index] });
@@ -128,9 +145,24 @@ function actionFor(name, args, data, blocks, view, now) {
     case 'unlink': return actions.unlinkDependency(state, args.task_id, args.depends_on_id);
     case 'makeRoom': return actions.applyMakeRoom(state, args, now);
     case 'cancelEvent': return actions.cancelEvent(state, args.event_id, now);
+    case 'pauseDay': return actions.pauseDay(state, args.date || formatDateISO(now), args.label || '', now);
+    case 'unpauseDay': return actions.unpauseDay(state, args.date || formatDateISO(now), now);
+    case 'activateMode': return actions.activateMode(state, { mode_id: args.mode_id, until_date: args.until_date || null }, now);
+    case 'scheduleModeRange': return actions.scheduleModeRange(state, args, now);
+    case 'deleteModeSchedule': return actions.deleteModeSchedule(state, args.event_id, now);
 
     case 'addTask': {
-      const task = buildTask({ title: args.title, priority: 0, duration_hours: args.minutes ? args.minutes / 60 : null, tag_ids: args.tag_id ? [args.tag_id] : [] }, generateULID(), now);
+      const todayMode = todayModeInfo(data.settings, data.day_events, now).mode;
+      const autoModes = !args.tag_id && todayMode.id !== NORMAL_MODE_ID && todayMode.id !== PAUSED_MODE_ID
+        ? [todayMode.id]
+        : undefined;
+      const task = buildTask({
+        title: args.title,
+        priority: 0,
+        duration_hours: args.minutes ? args.minutes / 60 : null,
+        tag_ids: args.tag_id ? [args.tag_id] : [],
+        ...(autoModes ? { modes: autoModes } : {})
+      }, generateULID(), now);
       const paused = pauseState(data.tags, [task], [], now).tasks.has(task.id);
       return { label: paused ? 'Added. It is paused with its tag' : 'Added', ops: [taskOp(task)], repack: false };
     }
@@ -222,12 +254,114 @@ function timerNow(data, now) {
   return event ? { event_id: event.id, title: event.title, end: event.end } : null;
 }
 
+/** Builds per-day month view entries (tag-window groups + loose/fixed tasks + mode info). */
+function buildMonthDays(data, schedule, startDateStr, endDateStr, now) {
+  const blocksByDate = new Map();
+  for (const b of schedule.blocks || []) {
+    if (!b.start || b.kind === 'meal' || b.kind === 'break') continue;
+    const dStr = formatDateISO(new Date(b.start));
+    if (dStr < startDateStr || dStr > endDateStr) continue;
+    let list = blocksByDate.get(dStr);
+    if (!list) { list = []; blocksByDate.set(dStr, list); }
+    list.push(b);
+  }
+  const twByDate = new Map();
+  for (const tw of schedule.tag_windows_computed || []) {
+    if (tw.date < startDateStr || tw.date > endDateStr) continue;
+    let list = twByDate.get(tw.date);
+    if (!list) { list = []; twByDate.set(tw.date, list); }
+    list.push(tw);
+  }
+
+  const tagById = new Map(data.tags.map(t => [t.id, t]));
+  const taskById = new Map(data.tasks.map(t => [t.id, t]));
+  const days = [];
+  const cursor = parseISOToLocalDate(startDateStr);
+  const endD = parseISOToLocalDate(endDateStr);
+
+  while (cursor.getTime() <= endD.getTime()) {
+    const dStr = formatDateISO(cursor);
+    const modeInfo = modeForDate(dStr, data.settings, data.day_events, now);
+    const merged = mergeContiguousBlocks(blocksByDate.get(dStr) || []);
+    const dayTagWindows = twByDate.get(dStr) || [];
+    const renderedIds = new Set();
+
+    const tagGroups = dayTagWindows.map(tw => {
+      const tag = tagById.get(tw.tag_id) || { id: tw.tag_id, name: 'Tag', color: '#3B82F6' };
+      const tagBlocks = merged.filter(b => {
+        if (b.tag_id === tag.id) return true;
+        const task = taskById.get(b.task_id);
+        return task && Array.isArray(task.tag_ids) && task.tag_ids.includes(tag.id);
+      });
+      tagBlocks.forEach(b => renderedIds.add(b.id));
+      return {
+        tag_id: tag.id,
+        name: tag.name,
+        color: tag.color || '#3B82F6',
+        items: tagBlocks.map(b => {
+          const task = taskById.get(b.task_id);
+          return {
+            task_id: b.task_id || '',
+            title: b.kind ? (b.title || 'Event') : (task?.title || b.title || 'Task'),
+            color: task?.color || tag.color || '#3B82F6',
+            start: b.start,
+            end: b.end,
+            locked: Boolean(b.is_locked)
+          };
+        })
+      };
+    });
+
+    const looseItems = merged
+      .filter(b => !renderedIds.has(b.id))
+      .map(b => {
+        const task = taskById.get(b.task_id);
+        return {
+          task_id: b.task_id || '',
+          title: b.kind ? (b.title || 'Event') : (task?.title || b.title || 'Task'),
+          color: task?.color || '#6366F1',
+          start: b.start,
+          end: b.end,
+          locked: Boolean(b.is_locked)
+        };
+      });
+
+    days.push({
+      date: dStr,
+      mode_id: modeInfo.mode.id,
+      mode_name: modeInfo.mode.name,
+      mode_icon: modeInfo.mode.icon || '',
+      mode_color: modeInfo.mode.color || '#6366F1',
+      mode_label: modeInfo.label,
+      is_paused: modeInfo.mode.id === PAUSED_MODE_ID,
+      tag_groups: tagGroups,
+      loose_items: looseItems
+    });
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return days;
+}
+
+/** Mon..Sun calendar grid bounds covering a given (year, month 1..12). */
+function monthGridBounds(year, month1Based) {
+  const first = new Date(year, month1Based - 1, 1);
+  const startOffset = (first.getDay() + 6) % 7;
+  const last = new Date(year, month1Based, 0);
+  const totalWeeks = Math.ceil((startOffset + last.getDate()) / 7);
+  const gridStart = new Date(first);
+  gridStart.setDate(gridStart.getDate() - startOffset);
+  const gridEnd = new Date(gridStart);
+  gridEnd.setDate(gridStart.getDate() + totalWeeks * 7 - 1);
+  return { start: formatDateISO(gridStart), end: formatDateISO(gridEnd) };
+}
+
 /** Everything the native screens and widgets show. */
 function screens(data, schedule, now) {
   const nowMs = new Date(now).getTime();
   const today = formatDateISO(now);
   const day = getDayOfWeekIndex(new Date(now));
-  const now_ = describeNow(schedule, { sessions: data.work_sessions, events: data.day_events }, now);
+  const now_ = describeNow(schedule, { sessions: data.work_sessions, events: data.day_events }, now, data.settings);
+  const todayMode = now_.mode;
 
   const item = block => {
     if (!block) return null;
@@ -254,7 +388,15 @@ function screens(data, schedule, now) {
     const date = new Date(now);
     date.setDate(date.getDate() + n);
     const key = formatDateISO(date);
-    days.push({ date: key, items: blocks.filter(b => b.listed !== false && formatDateISO(b.start) === key && new Date(b.end).getTime() > nowMs).map(item) });
+    const dm = modeForDate(key, data.settings, data.day_events, now);
+    days.push({
+      date: key,
+      is_paused: dm.mode.id === PAUSED_MODE_ID,
+      mode_id: dm.mode.id,
+      mode_icon: dm.mode.icon || '',
+      mode_label: dm.label,
+      items: blocks.filter(b => b.listed !== false && formatDateISO(b.start) === key && new Date(b.end).getTime() > nowMs).map(item)
+    });
   }
 
   let morning = null;
@@ -274,6 +416,7 @@ function screens(data, schedule, now) {
   }
 
   const pause = pauseState(data.tags, data.tasks, data.dependencies, now);
+  const modeInactive = inactiveTodayTaskIds(data.tasks, data.tags, data.settings, data.day_events, now);
   const question = now_.question && findTask(data, now_.question.task_id);
   const late = (schedule.alerts || [])
     .filter(a => a.level === 'red')
@@ -283,6 +426,13 @@ function screens(data, schedule, now) {
   const suggested = suggestMeal(data.meal_slots, data.day_events, nowMs);
   const pool = data.settings.break_pool;
 
+  // Precompute current month grid + through horizon end (at least 35 days ahead)
+  const nowDate = parseISOToLocalDate(new Date(now));
+  const currBounds = monthGridBounds(nowDate.getFullYear(), nowDate.getMonth() + 1);
+  const horizonEndStr = defaultMonthHorizonDate(now);
+  const monthEndStr = currBounds.end >= horizonEndStr ? currBounds.end : horizonEndStr;
+  const monthDays = buildMonthDays(data, schedule, currBounds.start, monthEndStr, now);
+
   return {
     now: {
       current: item(now_.current),
@@ -291,14 +441,34 @@ function screens(data, schedule, now) {
       morning,
       light: now_.light ? { closed: Boolean(now_.light.closed) } : null,
       late: late.map(t => ({ task_id: t.id, title: t.title, recurring: Boolean(t.recurrence) })),
-      breaks: pool && (pool.days || []).includes(day)
+      breaks: !todayMode.mode.silence_breaks && pool && (pool.days || []).includes(day)
         ? { used: Math.round(breakMinutesTaken(data.day_events, today)), total: pool.minutes_per_day }
-        : null
+        : null,
+      is_paused: now_.isPausedDay,
+      mode_label: todayMode.label
     },
-    meals: data.meal_slots.filter(m => (m.days || []).includes(day)).map(m => ({
+    today_mode: {
+      mode_id: todayMode.mode.id,
+      name: todayMode.mode.name,
+      icon: todayMode.mode.icon || '',
+      color: todayMode.mode.color || '#6366F1',
+      label: todayMode.label,
+      source: todayMode.source,
+      until_date: todayMode.until_date || '',
+      is_paused: todayMode.mode.id === PAUSED_MODE_ID
+    },
+    modes: allModes(data.settings).map(m => ({
+      id: m.id,
+      name: m.name,
+      icon: m.icon || '',
+      color: m.color || '#6366F1',
+      builtin: Boolean(m.builtin)
+    })),
+    meals: todayMode.mode.silence_meals ? [] : data.meal_slots.filter(m => (m.days || []).includes(day)).map(m => ({
       id: m.id, name: m.name, icon: m.icon || '', minutes: m.duration_minutes, suggested: m.id === suggested?.id
     })),
     days,
+    month: monthDays,
     tasks: data.tasks.filter(t => t.status === 'active').map(t => ({
       id: t.id,
       title: t.title,
@@ -309,7 +479,7 @@ function screens(data, schedule, now) {
       tag_ids: t.tag_ids || [],
       recurring: Boolean(t.recurrence),
       locked: Boolean(t.manual_schedule),
-      paused: pause.tasks.has(t.id),
+      paused: pause.tasks.has(t.id) || modeInactive.has(t.id),
       waiting_id: pause.waiting.get(t.id) || '',
       waiting_for: findTask(data, pause.waiting.get(t.id))?.title || ''
     })),
@@ -328,12 +498,16 @@ function run(json) {
 
   const ops = [];
 
-  // What a pause covers, perhaps one made on another device: its repeats are not
-  // missed, and work on it ends
+  // What a pause (tag, day off, or mode) covers: its repeats are not missed, and work on it ends
   const { held } = pauseState(data.tags, data.tasks, data.dependencies, now);
+  const modeInactive = inactiveTodayTaskIds(data.tasks, data.tags, data.settings, data.day_events, now);
+  const allHeld = new Set([...held, ...modeInactive]);
+  const tagSkipped = pausedRepeats(data.tasks, data.tags, data.occurrences, now);
+  const modeSkipped = modeSkippedRepeats(data.tasks, data.tags, data.settings, data.day_events, [...data.occurrences, ...tagSkipped], now);
   const settled = [
-    ...pausedRepeats(data.tasks, data.tags, data.occurrences, now).map(r => ({ collection: 'occurrences', id: r.id, after: r })),
-    ...pausedSessions(data.work_sessions, held, now).map(s => ({ collection: 'work_sessions', id: s.id, after: s }))
+    ...tagSkipped.map(r => ({ collection: 'occurrences', id: r.id, after: r })),
+    ...modeSkipped.map(r => ({ collection: 'occurrences', id: r.id, after: r })),
+    ...pausedSessions(data.work_sessions, allHeld, now).map(s => ({ collection: 'work_sessions', id: s.id, after: s }))
   ];
   apply(data, settled);
   ops.push(...settled);
@@ -365,7 +539,7 @@ function run(json) {
 
   let change = null;
   if (action) {
-    const view = describeNow(schedule, { sessions: data.work_sessions, events: data.day_events }, now);
+    const view = describeNow(schedule, { sessions: data.work_sessions, events: data.day_events }, now, data.settings);
     const result = actionFor(action.name, action.args || {}, data, schedule.blocks, view, now);
     if (result) {
       const before = schedule.blocks;
@@ -440,4 +614,21 @@ function room(json) {
   }));
 }
 
-globalThis.cronograma = { run, defaults, sync, room };
+/**
+ * Computes any calendar month grid (year, month 1..12) on demand without mutating storage.
+ * @param {string} json - { records, settings, year, month, now }
+ */
+function month(json) {
+  const { records, settings, year, month: month1, now } = JSON.parse(json);
+  const data = { settings };
+  for (const name of COLLECTIONS) data[name] = records[name] || [];
+  const bounds = monthGridBounds(year, month1);
+  const schedule = plan(data, now, [], bounds.end);
+  return JSON.stringify({
+    year,
+    month: month1,
+    days: buildMonthDays(data, schedule, bounds.start, bounds.end, now)
+  });
+}
+
+globalThis.cronograma = { run, defaults, sync, room, month };

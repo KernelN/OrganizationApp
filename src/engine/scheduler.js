@@ -6,6 +6,14 @@ import { takeFirstN, findFirstContiguousBlock, markSlotsOccupied } from './slot-
 import { processRecurrence } from './recurrence-engine.js';
 import { planReserves, creditedMs, runningSession, lightDay, extraWorkMinutes } from './live-day.js';
 import { pauseState } from './pause.js';
+import {
+  modeForDate,
+  dayWorkWindowsForDate,
+  isTagActiveInMode,
+  isTaskActiveInMode,
+  indefiniteModeHold,
+  NORMAL_MODE_ID
+} from './modes.js';
 
 /**
  * Merges a sorted array of allocated slots into contiguous time ranges.
@@ -77,11 +85,14 @@ function isInRepeatPeriod(instance, dateStr) {
  * @param {Object} workWindows
  * @returns {boolean}
  */
-function hasWorkDayInPeriod(instance, workWindows) {
+function hasWorkDayInPeriod(instance, workWindows, workWindowsForDate = null, dayAllowed = null) {
   const day = new Date(instance.scheduled_occurrence);
   // Seven days cover every weekday, however long the period is
   for (let i = 0; i < 7 && isInRepeatPeriod(instance, formatDateISO(day)); i++) {
-    if ((workWindows[getDayName(day)] || []).length > 0) return true;
+    const dStr = formatDateISO(day);
+    const dayName = getDayName(day);
+    const wins = workWindowsForDate ? workWindowsForDate(dStr, dayName) : (workWindows[dayName] || []);
+    if (wins.length > 0 && (!dayAllowed || dayAllowed(dStr))) return true;
     day.setDate(day.getDate() - 1);
   }
   return false;
@@ -111,10 +122,32 @@ export function computeSchedule(tasks = [], tags = [], dependencies = [], settin
 }
 
 function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, live) {
-  // Paused tasks, and those waiting for one, are not planned; paused tags get no windows
+  const liveEvents = live.events || [];
+  // Paused tasks (by tag or indefinite mode), and those waiting for one, are not planned
   const pause = pauseState(allTags, allTasks, dependencies, now);
-  const tasks = pause.held.size ? allTasks.filter(t => !pause.held.has(t.id)) : allTasks;
+  const modeHold = indefiniteModeHold(allTasks, allTags, dependencies, settings, liveEvents, now);
+  const heldTaskIds = new Set([...pause.held, ...modeHold.held]);
+  const tasks = heldTaskIds.size ? allTasks.filter(t => !heldTaskIds.has(t.id)) : allTasks;
   const tags = pause.tags.size ? allTags.filter(t => !pause.tags.has(t.id)) : allTags;
+
+  const hasModeLogic = Boolean(
+    (settings?.active_mode?.mode_id && settings.active_mode.mode_id !== NORMAL_MODE_ID) ||
+    liveEvents.some(e => e.type === 'mode_schedule') ||
+    (Array.isArray(settings?.modes) && settings.modes.length > 0)
+  );
+  const modeCache = new Map();
+  const modeInfoOf = (dateStr) => {
+    let cached = modeCache.get(dateStr);
+    if (!cached) {
+      cached = modeForDate(dateStr, settings, liveEvents, now);
+      modeCache.set(dateStr, cached);
+    }
+    return cached;
+  };
+  const modeOf = (dateStr) => modeInfoOf(dateStr).mode;
+  const workWindowsForDate = hasModeLogic
+    ? (dateStr, dayName) => dayWorkWindowsForDate(dateStr, dayName, settings, liveEvents, now)
+    : null;
 
   const nowObj = new Date(now);
   const nowMs = nowObj.getTime();
@@ -134,15 +167,15 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
   const fallbackHorizonMs = nowMs + (fallbackDays * 24 * 60 * 60 * 1000);
   // Whole days only: a window ending at the current time would cut its last day short
   const endOfDay = ms => new Date(ms).setHours(23, 59, 59, 999);
-  const horizonMs = endOfDay(Math.max(farthestDeadline || 0, fallbackHorizonMs));
-  // Repeats stop a day earlier, unless a deadline reaches further: that many days of
-  // them, each with its whole day to fit in
-  const repeatsEnd = new Date(endOfDay(Math.max(farthestDeadline || 0, fallbackHorizonMs - 24 * 60 * 60 * 1000))).toISOString();
+  const minHorizonMs = live.minHorizonDate ? endOfDay(parseISOToLocalDate(live.minHorizonDate).getTime()) : 0;
+  const horizonMs = endOfDay(Math.max(farthestDeadline || 0, fallbackHorizonMs, minHorizonMs));
+  // Repeats stop a day earlier, unless a deadline or requested horizon reaches further
+  const repeatsEnd = new Date(endOfDay(Math.max(farthestDeadline || 0, fallbackHorizonMs - 24 * 60 * 60 * 1000, minHorizonMs))).toISOString();
   const horizon = new Date(horizonMs).toISOString();
 
   const slotSizeHours = (settings.slot_granularity_minutes || 15) / 60;
   // Schedule today's work from `now` only (never place unfinished work in past hours)
-  const allSlots = generateTimeSlots(nowObj, horizon, settings.work_windows || {}, settings.break_windows || {}, slotSizeHours, extraWorkMinutes(live.events));
+  const allSlots = generateTimeSlots(nowObj, horizon, settings.work_windows || {}, settings.break_windows || {}, slotSizeHours, extraWorkMinutes(liveEvents), workWindowsForDate);
 
   // Index slots by local YYYY-MM-DD date string for O(1) day lookup
   const slotsByDate = new Map();
@@ -233,14 +266,24 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
 
   // 1c. The running session, meals and breaks
   const todayStr = formatDateISO(nowObj);
-  // A session still open on a held task no longer takes up the present
-  const sessions = (live.sessions || []).filter(s => s.end || !pause.held.has(s.task_id));
+  const todayModeId = modeOf(todayStr).id;
+  // A session still open on a held or today-inactive task no longer takes up the present
+  const sessions = (live.sessions || []).filter(s => {
+    if (s.end) return true;
+    if (heldTaskIds.has(s.task_id)) return false;
+    if (hasModeLogic) {
+      const t = allTasks.find(item => item.id === s.task_id);
+      if (t && !t.manual_schedule && !isTaskActiveInMode(t, todayModeId, allTags)) return false;
+    }
+    return true;
+  });
   const running = runningSession(sessions, nowMs);
   const reserves = planReserves({
     nowMs,
     horizonMs,
     live: { ...live, sessions },
     workWindows: settings.work_windows || {},
+    settings,
     busy: scheduledBlocks.map(b => ({ startMs: new Date(b.start).getTime(), endMs: new Date(b.end).getTime() }))
   });
   for (const { listed, ...block } of reserves) {
@@ -324,7 +367,18 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
   const topLevelManualWindowsMap = {};
   for (const tag of tags) {
     if (!tag.parent_tag_id && tag.time_window_mode === 'manual') {
-      tagWindowMap[tag.id] = expandManualWindows(tag.time_windows || {}, now, horizon);
+      const rawExpanded = expandManualWindows(tag.time_windows || {}, now, horizon);
+      if (hasModeLogic) {
+        const filtered = {};
+        for (const [dateStr, winList] of Object.entries(rawExpanded)) {
+          if (isTagActiveInMode(tag, modeOf(dateStr).id, allTags)) {
+            filtered[dateStr] = winList;
+          }
+        }
+        tagWindowMap[tag.id] = filtered;
+      } else {
+        tagWindowMap[tag.id] = rawExpanded;
+      }
       for (const [dateStr, winList] of Object.entries(tagWindowMap[tag.id])) {
         if (!topLevelManualWindowsMap[dateStr]) topLevelManualWindowsMap[dateStr] = [];
         topLevelManualWindowsMap[dateStr].push(...winList);
@@ -341,6 +395,17 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
     }
     return (item.duration_hours || 0) - doneMs / 3600000;
   };
+  const isRoutineRepeatAllowed = (instance) => {
+    if (!instance.is_recurring_instance) return true;
+    const ownDate = formatDateISO(instance.scheduled_occurrence);
+    if (hasModeLogic && !isTaskActiveInMode(instance, modeOf(ownDate).id, allTags)) return false;
+    return hasWorkDayInPeriod(
+      instance,
+      settings.work_windows || {},
+      workWindowsForDate,
+      hasModeLogic ? (dStr) => isTaskActiveInMode(instance, modeOf(dStr).id, allTags) : null
+    );
+  };
   const demandItems = [];
   for (const t of tasks) {
     if (t.status !== 'active' || t.manual_schedule || t.recurrence) continue;
@@ -348,7 +413,7 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
     if (left > 0.001) demandItems.push({ ...t, duration_hours: left });
   }
   for (const instance of recurringInstances) {
-    if (instance.is_recurring_instance && !hasWorkDayInPeriod(instance, settings.work_windows || {})) continue;
+    if (!isRoutineRepeatAllowed(instance)) continue;
     const left = remainingDemandHours(instance);
     if (left > 0.001) demandItems.push({ ...instance, duration_hours: left });
   }
@@ -425,12 +490,15 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
     }, 0);
 
     if (dayCap > 0 && autoRootTags.length > 0) {
+      const dayModeId = hasModeLogic ? modeOf(dStr).id : NORMAL_MODE_ID;
       const todays = demandItems.filter(item => {
+        if (hasModeLogic && !isTaskActiveInMode(item, dayModeId, allTags)) return false;
         const tag = (item.tag_ids || []).map(id => tagById.get(id)).find(tg => tg?.auto_expand_config);
         return canServe(item, dStr, tag?.auto_expand_config.assigned_days || [0, 1, 2, 3, 4]);
       });
 
       const eligibleRoots = autoRootTags.filter(t => {
+        if (hasModeLogic && !isTagActiveInMode(t, dayModeId, allTags)) return false;
         const assigned = t.auto_expand_config.assigned_days || [0, 1, 2, 3, 4];
         if (!assigned.includes(dayIdx)) return false;
         if (t.start_date && parseISOToLocalDate(t.start_date) > currD) return false;
@@ -689,7 +757,16 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
     const parentWindows = tagWindowMap[tag.parent_tag_id] || {};
 
     if (tag.time_window_mode === 'manual') {
-      tagWindowMap[tag.id] = expandManualWindows(tag.time_windows || {}, now, horizon, parentWindows);
+      const rawSub = expandManualWindows(tag.time_windows || {}, now, horizon, parentWindows);
+      if (hasModeLogic) {
+        const filtered = {};
+        for (const [d, wList] of Object.entries(rawSub)) {
+          if (isTagActiveInMode(tag, modeOf(d).id, allTags)) filtered[d] = wList;
+        }
+        tagWindowMap[tag.id] = filtered;
+      } else {
+        tagWindowMap[tag.id] = rawSub;
+      }
       if (!parentUnreservedMap[tag.parent_tag_id]) {
         parentUnreservedMap[tag.parent_tag_id] = {};
         for (const [d, wList] of Object.entries(parentWindows)) {
@@ -758,7 +835,7 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
         const dIdx = (subCurrD.getDay() + 6) % 7;
         const dStr = formatDateISO(subCurrD);
 
-        if (!assignedDays.includes(dIdx)) {
+        if (!assignedDays.includes(dIdx) || (hasModeLogic && !isTagActiveInMode(tag, modeOf(dStr).id, allTags))) {
           dailyHoursMap[dStr] = 0;
           subCurrD.setDate(subCurrD.getDate() + 1);
           continue;
@@ -941,7 +1018,7 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
 
   // 4b. Add recurring & catch-up instances generated for the horizon
   for (const instance of recurringInstances) {
-    if (instance.is_recurring_instance && !hasWorkDayInPeriod(instance, settings.work_windows || {})) continue;
+    if (!isRoutineRepeatAllowed(instance)) continue;
     if (!(instance.duration_hours > 0)) continue;
     schedulablePool.push({ ...instance });
   }
@@ -962,7 +1039,10 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
   // ── PHASE 5: Scoring ─────────────────────────────────────
   const alertOrder = { red: 0, orange: 1, none: 2 };
   for (const task of schedulablePool) {
-    task._alert_level = computeAlertLevel(task, now, allSlots);
+    const scoringSlots = hasModeLogic && task.deadline
+      ? allSlots.filter(s => isTaskActiveInMode(task, modeOf(s.dateStr).id, allTags))
+      : allSlots;
+    task._alert_level = computeAlertLevel(task, now, scoringSlots);
     task._slack = computeSlack(task, now);
     task._eff_alert_order = alertOrder[task._alert_level];
     task._eff_priority = task.priority ?? 0;
@@ -1242,6 +1322,7 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
           continue;
         }
         if (!task.ignore_breaks && s.is_break) continue;
+        if (hasModeLogic && !isTaskActiveInMode(task, modeOf(s.dateStr).id, allTags)) continue;
         if (Array.isArray(task.allowed_cumulative_days) && !task.allowed_cumulative_days.includes(s.dayOfWeek)) continue;
         if (dayAllowed && !dayAllowed(s.dateStr)) continue;
         if (light && s.dateStr === todayStr && (light.closed || (!isDueToday(task) && todayCount >= todayLimit))) continue;
@@ -1354,11 +1435,34 @@ function buildSchedule(allTasks, allTags, dependencies, settings, now, ulidGen, 
 
   scheduledBlocks.sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
 
+  const dayModes = {};
+  if (hasModeLogic) {
+    const d = parseISOToLocalDate(nowObj);
+    const endDay = parseISOToLocalDate(new Date(horizonMs));
+    while (d.getTime() <= endDay.getTime()) {
+      const dStr = formatDateISO(d);
+      const info = modeInfoOf(dStr);
+      if (info.mode.id !== NORMAL_MODE_ID) {
+        dayModes[dStr] = {
+          mode_id: info.mode.id,
+          name: info.mode.name,
+          icon: info.mode.icon || '',
+          color: info.mode.color || '#64748B',
+          label: info.label,
+          source: info.source,
+          event_id: info.event?.id || null
+        };
+      }
+      d.setDate(d.getDate() + 1);
+    }
+  }
+
   return {
     computed_at: now,
     horizon_end: horizon,
     blocks: scheduledBlocks,
     alerts,
-    tag_windows_computed: tagWindowsComputedList
+    tag_windows_computed: tagWindowsComputedList,
+    day_modes: dayModes
   };
 }

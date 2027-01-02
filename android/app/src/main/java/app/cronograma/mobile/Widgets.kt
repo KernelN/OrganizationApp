@@ -9,6 +9,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.glance.*
 import androidx.glance.action.ActionParameters
@@ -25,34 +26,46 @@ import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.lazy.LazyColumn
 import androidx.glance.appwidget.lazy.items
 import androidx.glance.appwidget.provideContent
+import androidx.glance.appwidget.state.updateAppWidgetState
 import androidx.glance.appwidget.updateAll
 import androidx.glance.layout.*
 import androidx.glance.semantics.contentDescription
 import androidx.glance.semantics.semantics
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
+import androidx.glance.text.TextAlign
 import androidx.glance.text.TextStyle
+import androidx.glance.unit.ColorProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
-/** What a widget draws: the engine's view, and the last change if it is still fresh enough to undo. */
-data class Shown(val view: View = View(), val undoable: String = "")
+/** What a widget draws: the engine's view, any cached extra months, and the last undoable change. */
+data class Shown(
+    val view: View = View(),
+    val undoable: String = "",
+    val extraMonths: Map<String, List<MonthDay>> = emptyMap()
+)
 
 private const val UNDO_FOR_MS = 10 * 60_000L
 
 private fun shownOf(rows: List<Record>): Shown {
     val change = rows.firstOrNull { it.id == "change" }?.json()
     val fresh = change != null && change.getJSONArray("undo").length() > 0 && System.currentTimeMillis() - change.getLong("at") < UNDO_FOR_MS
-    return Shown(viewOf(rows.firstOrNull { it.id == "view" }), if (fresh) change!!.getString("label") else "")
+    val extras = rows.filter { it.id.startsWith("month_") }
+        .associate { it.id to monthDaysOf(it.json().optJSONArray("days")) }
+    return Shown(viewOf(rows.firstOrNull { it.id == "view" }), if (fresh) change!!.getString("label") else "", extras)
 }
 
 /** Keeps a widget drawn from the database for as long as Android keeps it alive. */
 private suspend fun GlanceAppWidget.show(context: Context, content: @Composable ColumnScope.(Shown) -> Unit): Nothing {
     val records = Store.get(context).records()
-    val first = withContext(Dispatchers.IO) { shownOf(listOfNotNull(records.get("widget", "view"), records.get("widget", "change"))) }
+    val first = withContext(Dispatchers.IO) { shownOf(records.all("widget")) }
     val updates = records.observe("widget").map(::shownOf)
     provideContent {
         val shown by updates.collectAsState(first)
@@ -68,6 +81,7 @@ suspend fun updateWidgets(context: Context) {
     NowWidget().updateAll(context)
     DayWidget().updateAll(context)
     TodoWidget().updateAll(context)
+    MonthWidget().updateAll(context)
 }
 
 private val ACTION = ActionParameters.Key<String>("action")
@@ -218,7 +232,7 @@ class NowWidget : GlanceAppWidget() {
 
 class DayWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) = show(context) { shown ->
-        val items = shown.view.days.firstOrNull { it.first == LocalDate.now() }?.second.orEmpty()
+        val items = shown.view.days.firstOrNull { it.date == LocalDate.now() }?.items.orEmpty()
         Header("Today", openApp(context), sheet(context, "add"))
         UndoRow(shown)
         if (items.isEmpty()) Words("Nothing else planned today", quiet = true, modifier = GlanceModifier.padding(4.dp))
@@ -260,7 +274,7 @@ private fun todoTasks(view: View, list: String): List<Task> {
         list == "inbox" -> view.tasks.filter { it.minutes == 0 && !it.recurring }
         tag != null -> view.tasks.filter { tag in it.tagIds }
         else -> {
-            val planned = view.days.firstOrNull { it.first == today }?.second.orEmpty().filter { it.isTask }.map { it.taskId }.toSet()
+            val planned = view.days.firstOrNull { it.date == today }?.items.orEmpty().filter { it.isTask }.map { it.taskId }.toSet()
             view.tasks.filter { it.id in planned || (it.deadline.isNotEmpty() && !local(it.deadline).toLocalDate().isAfter(today)) }
         }
     }
@@ -313,4 +327,187 @@ class DayWidgetReceiver : GlanceAppWidgetReceiver() {
 
 class TodoWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = TodoWidget()
+}
+
+/* ── Month ── */
+
+private val MONTH_OFFSET = intPreferencesKey("month_offset")
+private val MONTH_DELTA = ActionParameters.Key<Int>("delta")
+private val WIDGET_MONTH_FMT = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.US)
+private val WIDGET_WEEKDAYS = listOf("M", "T", "W", "T", "F", "S", "S")
+
+private fun openDayInApp(context: Context, date: LocalDate) = actionStartActivity(
+    Intent(context, MainActivity::class.java)
+        .setData(Uri.parse("cronograma:day/$date"))
+        .putExtra("open_date", date.toString())
+        .putExtra("open_mode", "day")
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+)
+
+/** Steps a MonthWidget instance forward/back by months and computes future months on demand. */
+class MonthNavAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        val delta = parameters[MONTH_DELTA] ?: 0
+        var nextOffset = 0
+        updateAppWidgetState(context, glanceId) { prefs ->
+            val current = prefs[MONTH_OFFSET] ?: 0
+            nextOffset = if (delta == 0) 0 else (current + delta).coerceIn(-12, 24)
+            prefs[MONTH_OFFSET] = nextOffset
+        }
+        val ym = YearMonth.now().plusMonths(nextOffset.toLong())
+        if (nextOffset != 0) {
+            runCatching { Day.loadMonth(context.applicationContext, ym.year, ym.monthValue, cacheForWidget = true) }
+        }
+        MonthWidget().update(context, glanceId)
+    }
+}
+
+private fun widgetGridDates(ym: YearMonth): List<LocalDate> {
+    val first = ym.atDay(1)
+    val startOffset = first.dayOfWeek.value - 1
+    val totalWeeks = (startOffset + ym.lengthOfMonth() + 6) / 7
+    val start = first.minusDays(startOffset.toLong())
+    return (0 until totalWeeks * 7).map { start.plusDays(it.toLong()) }
+}
+
+class MonthWidget : GlanceAppWidget() {
+    override val sizeMode = SizeMode.Exact
+
+    override suspend fun provideGlance(context: Context, id: GlanceId) = show(context) { shown ->
+        val offset = currentState(MONTH_OFFSET) ?: 0
+        val today = LocalDate.now()
+        val ym = YearMonth.from(today).plusMonths(offset.toLong())
+        val extraKey = "month_%04d_%02d".format(ym.year, ym.monthValue)
+        val byDate = (shown.extraMonths[extraKey] ?: shown.view.monthDays).associateBy { it.date }
+        val weeks = widgetGridDates(ym).chunked(7)
+
+        // Header: Month title, prev/next arrows, quick add
+        Row(GlanceModifier.fillMaxWidth().padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Words(
+                ym.format(WIDGET_MONTH_FMT), 14, bold = true,
+                modifier = GlanceModifier.defaultWeight().padding(start = 4.dp)
+                    .clickable(actionRunCallback<MonthNavAction>(actionParametersOf(MONTH_DELTA to 0)))
+            )
+            Chip("◀", actionRunCallback<MonthNavAction>(actionParametersOf(MONTH_DELTA to -1)), say = "Previous month", modifier = GlanceModifier.width(36.dp))
+            Chip("▶", actionRunCallback<MonthNavAction>(actionParametersOf(MONTH_DELTA to 1)), say = "Next month", modifier = GlanceModifier.width(36.dp))
+            Chip("+", sheet(context, "add"), say = "Add a task", modifier = GlanceModifier.width(36.dp))
+        }
+
+        // Mon..Sun header
+        Row(GlanceModifier.fillMaxWidth().padding(bottom = 2.dp)) {
+            for (dayLabel in WIDGET_WEEKDAYS) {
+                Text(
+                    dayLabel,
+                    GlanceModifier.defaultWeight(),
+                    maxLines = 1,
+                    style = TextStyle(
+                        color = GlanceTheme.colors.onSurfaceVariant,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+                )
+            }
+        }
+
+        // Vertically scrollable week rows: each week expands to show wrappable task names cleanly
+        LazyColumn(GlanceModifier.fillMaxSize()) {
+            items(weeks, itemId = { week -> week.first().toEpochDay() }) { week ->
+                Row(GlanceModifier.fillMaxWidth().padding(vertical = 1.dp)) {
+                    for (date in week) {
+                        val info = byDate[date] ?: MonthDay(date = date)
+                        val isToday = date == today
+                        val inMonth = date.month == ym.month
+                        val cellBg = when {
+                            info.isPaused -> androidx.compose.ui.graphics.Color(0xFF232634)
+                            info.modeId != "normal" -> colorOf(info.modeColor, androidx.compose.ui.graphics.Color(0xFFF59E0B)).copy(alpha = 0.16f)
+                            isToday -> androidx.compose.ui.graphics.Color(0xFF2C2F54)
+                            else -> androidx.compose.ui.graphics.Color(0xFF171820)
+                        }
+
+                        Column(
+                            GlanceModifier.defaultWeight()
+                                .padding(1.dp)
+                                .cornerRadius(6.dp)
+                                .background(cellBg)
+                                .clickable(openDayInApp(context, date))
+                                .padding(horizontal = 2.dp, vertical = 2.dp)
+                        ) {
+                            Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    date.dayOfMonth.toString(),
+                                    maxLines = 1,
+                                    style = TextStyle(
+                                        color = ColorProvider(
+                                            when {
+                                                isToday -> androidx.compose.ui.graphics.Color(0xFF818CF8)
+                                                inMonth -> androidx.compose.ui.graphics.Color(0xFFE4E5F0)
+                                                else -> androidx.compose.ui.graphics.Color(0xFF6B7085)
+                                            }
+                                        ),
+                                        fontSize = 10.sp,
+                                        fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium
+                                    )
+                                )
+                                if (info.modeId != "normal") {
+                                    Text(
+                                        info.modeIcon.ifEmpty { "⏸" },
+                                        GlanceModifier.padding(start = 1.dp),
+                                        maxLines = 1,
+                                        style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 8.sp)
+                                    )
+                                }
+                            }
+
+                            val items = info.allItems
+                            if (info.isPaused && items.isEmpty()) {
+                                Box(
+                                    GlanceModifier.fillMaxWidth().padding(top = 1.dp)
+                                        .cornerRadius(3.dp)
+                                        .background(androidx.compose.ui.graphics.Color(0xFF2E3142))
+                                        .padding(horizontal = 2.dp, vertical = 1.dp)
+                                ) {
+                                    Text(
+                                        info.modeLabel.ifEmpty { "Off" },
+                                        maxLines = 2,
+                                        style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 8.sp)
+                                    )
+                                }
+                            } else {
+                                for (it in items.take(6)) {
+                                    val c = colorOf(it.color, androidx.compose.ui.graphics.Color(0xFF6366F1))
+                                    Box(
+                                        GlanceModifier.fillMaxWidth().padding(top = 1.dp)
+                                            .cornerRadius(3.dp)
+                                            .background(c.copy(alpha = 0.28f))
+                                            .padding(horizontal = 2.dp, vertical = 1.dp)
+                                    ) {
+                                        Text(
+                                            it.title,
+                                            maxLines = 3,
+                                            style = TextStyle(
+                                                color = ColorProvider(androidx.compose.ui.graphics.Color(0xFFF1F2F8)),
+                                                fontSize = 8.sp
+                                            )
+                                        )
+                                    }
+                                }
+                                if (items.size > 6) {
+                                    Text(
+                                        "+${items.size - 6}",
+                                        maxLines = 1,
+                                        style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 8.sp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+class MonthWidgetReceiver : GlanceAppWidgetReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = MonthWidget()
 }

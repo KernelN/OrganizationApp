@@ -1,5 +1,6 @@
 import { LitElement, html, css } from 'lit';
 import './day-settings.js';
+import './modes-settings.js';
 import './cloud-settings.js';
 import { cloud } from '../../state/cloud.js';
 import { sharedStyles } from '../../styles/shared-styles.js';
@@ -328,6 +329,11 @@ export class CronoSettingsView extends LitElement {
 
     return html`
       ${appState.embedded ? '' : html`<h2 style="margin: 0; font-size: 18px;">Settings</h2>`}
+
+      <div class="section-card">
+        <h3 class="section-title">⏸️ Modes & Paused Days</h3>
+        <crono-modes-settings></crono-modes-settings>
+      </div>
 
       <div class="section-card">
         <h3 class="section-title">🍽️ Meals & Breaks</h3>

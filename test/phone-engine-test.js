@@ -169,5 +169,40 @@ const later = records.day_events.find(e => e.title === 'Later');
 out = act('cancelEvent', { event_id: later.id });
 assert(!records.day_events.some(e => e.id === later.id), 'A booking for later can be cancelled');
 
+// Pause Day, Modes, Quick-Add mode auto-assign, and Month payload
+clock = at(9, 0);
+records.tasks = [];
+records.tags = [];
+records.dependencies = [];
+records.day_events = [];
+records.work_sessions = [];
+settings.modes = [{ id: 'vac', name: 'Vacation', icon: '🌴', color: '#F59E0B', silence_meals: false, silence_breaks: true, work_windows: null }];
+settings.active_mode = null;
+
+act('addTask', { title: 'Normal work', minutes: 60 });
+out = act('pauseDay', { date: '2026-01-16', label: 'Holiday' });
+assert(out.view.today_mode.is_paused && out.view.today_mode.label === 'Holiday', 'pauseDay marks today as paused with label');
+assert(out.view.days[0].items.length === 0, 'Paused day has no flexible tasks');
+assert(out.view.month.some(d => d.date === '2026-01-16' && d.is_paused), 'Month view reflects paused day');
+out = act('unpauseDay', { date: '2026-01-16' });
+assert(!out.view.today_mode.is_paused && out.view.days[0].items.some(i => i.title === 'Normal work'), 'unpauseDay brings flexible tasks back');
+
+// Switching to a custom mode and quick-adding an untagged task assigns it to the active mode
+out = act('activateMode', { mode_id: 'vac' });
+const savedSettings = out.ops.find(o => o.collection === 'settings')?.after;
+if (savedSettings) Object.assign(settings, savedSettings);
+assert(out.view.today_mode.mode_id === 'vac', 'activateMode switches to Vacation');
+assert(out.view.tasks.find(t => t.title === 'Normal work').paused === true, 'Normal task is muted while in Vacation mode');
+out = act('addTask', { title: 'Buy sunscreen', minutes: 30 });
+const sunscreen = records.tasks.find(t => t.title === 'Buy sunscreen');
+assert(Array.isArray(sunscreen?.modes) && sunscreen.modes.includes('vac'), 'Quick-added untagged task in custom mode auto-assigns to active mode');
+assert(out.view.days[0].items.some(i => i.title === 'Buy sunscreen'), 'Vacation quick-add task schedules today');
+
+// On-demand future month computation via cronograma.month
+const futureMonth = JSON.parse(globalThis.cronograma.month(JSON.stringify({
+  records, settings, year: 2026, month: 3, now: new Date(clock).toISOString()
+})));
+assert(futureMonth.year === 2026 && futureMonth.month === 3 && futureMonth.days.length >= 28, 'cronograma.month computes future calendar month grids on demand');
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 process.exit(failed ? 1 : 0);

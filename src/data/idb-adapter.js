@@ -53,6 +53,8 @@ export const DEFAULT_SETTINGS = {
   default_accumulation_cap: 5,
   default_splittable: true,
   break_pool: { minutes_per_day: 30, typical_minutes: 15, days: [0, 1, 2, 3, 4] },
+  modes: [],
+  active_mode: null,
   locale: 'en',
   vercel_sync: {
     enabled: false,
@@ -86,6 +88,9 @@ export function buildTask(taskData, id, now) {
     parent_task_id: taskData.parent_task_id || null,
     accumulated_count: taskData.accumulated_count || 0
   };
+  if (taskData.modes !== undefined) {
+    task.modes = Array.isArray(taskData.modes) && taskData.modes.length > 0 ? [...taskData.modes] : null;
+  }
   if (task.recurrence && !task.recurrence.base) {
     task.recurrence = { ...task.recurrence, base: routineBase(task, now) };
   }
@@ -370,6 +375,9 @@ export class IndexedDBAdapter extends DataAccessLayer {
       created_at: now,
       updated_at: now
     };
+    if (tagData.modes !== undefined) {
+      tag.modes = Array.isArray(tagData.modes) && tagData.modes.length > 0 ? [...tagData.modes] : null;
+    }
 
     const db = await this.dbPromise;
     await db.put('tags', tag);
